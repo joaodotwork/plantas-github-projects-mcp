@@ -66,7 +66,8 @@ export function createServer(options: CreateServerOptions = {}): Server {
 
   // Handle tool calls
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
+    const { name } = request.params;
+    const args: Record<string, unknown> = request.params.arguments ?? {};
     const startTime = Date.now();
     const entry = registry.get(name);
 
