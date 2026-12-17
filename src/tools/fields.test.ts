@@ -1093,6 +1093,91 @@ describe("delete_project_field", () => {
   });
 });
 
+// Found in the live run: the preview for a built-in field gave no warning,
+// although GitHub refuses the delete ("Only custom fields can be deleted").
+describe("delete_project_field on a built-in field", () => {
+  const NOTES = { id: "PVTF_notes", name: "Notes", dataType: "TEXT" };
+  const base: Route[] = [
+    ["fields(first: 100)", () => fieldsResponse()],
+    ["fieldValueByName", () => itemsResponse({ i1: TODO, i2: null })],
+  ];
+  const deleteOk: Route = [
+    "deleteProjectV2Field",
+    () => ({ deleteProjectV2Field: { projectV2Field: NOTES } }),
+  ];
+  const deleteRefused: Route = [
+    "deleteProjectV2Field",
+    () => { throw new Error("Only custom fields can be deleted"); },
+  ];
+
+  it("says in the preview that a field with a built-in data type cannot be deleted", async () => {
+    const gh = fakeGithub([...base, deleteOk]);
+    const result = await call("delete_project_field", { projectId: PROJECT_ID, fieldName: "Title" }, gh.ctx);
+    expect(result).toMatchObject({
+      deleted: false,
+      canDelete: false,
+      field: { id: "PVTF_title", name: "Title", dataType: "TITLE" },
+    });
+    expect(result.warning).toBe(
+      "Field 'Title' is a built-in field (TITLE), and GitHub only lets custom fields be deleted. A call with confirm: true would be refused.",
+    );
+    // Not offered as something that would be deleted.
+    expect(result).not.toHaveProperty("wouldDelete");
+    expect(result).not.toHaveProperty("hint");
+  });
+
+  it("refuses the confirmed call on such a field without asking GitHub", async () => {
+    const gh = fakeGithub([...base, deleteOk]);
+    await expect(
+      call("delete_project_field", { projectId: PROJECT_ID, fieldName: "Title", confirm: true }, gh.ctx),
+    ).rejects.toThrow(
+      "Field 'Title' is a built-in field (TITLE), and GitHub only lets custom fields be deleted. Nothing was deleted.",
+    );
+    expect(gh.mutations()).toHaveLength(0);
+  });
+
+  it("warns in the preview for Status, which the API cannot tell from a custom single-select", async () => {
+    const gh = fakeGithub([...base, deleteOk]);
+    const result = await call("delete_project_field", { projectId: PROJECT_ID, fieldName: "Status" }, gh.ctx);
+    expect(result.deleted).toBe(false);
+    expect(result.warning).toContain("looks like the project's built-in Status field");
+    expect(result.warning).toContain("expected to be refused");
+    // Still a preview of a delete: the name is only a hint.
+    expect(result.wouldDelete.field.id).toBe(STATUS_ID);
+  });
+
+  it("turns GitHub's refusal of a confirmed Status delete into a clear message", async () => {
+    const gh = fakeGithub([...base, deleteRefused]);
+    await expect(
+      call("delete_project_field", { projectId: PROJECT_ID, fieldName: "Status", confirm: true }, gh.ctx),
+    ).rejects.toThrow(
+      "Field 'Status' is a built-in field, and GitHub only lets custom fields be deleted. Nothing was deleted.",
+    );
+    // GitHub was asked: the name alone is not proof.
+    expect(gh.mutations()).toHaveLength(1);
+  });
+
+  it("gives no warning for a custom field, and deletes it", async () => {
+    const gh = fakeGithub([...base, deleteOk]);
+    const preview = await call("delete_project_field", { projectId: PROJECT_ID, fieldName: "Notes" }, gh.ctx);
+    expect(preview).not.toHaveProperty("warning");
+    expect(preview.wouldDelete.field).toEqual(NOTES);
+    const result = await call(
+      "delete_project_field",
+      { projectId: PROJECT_ID, fieldName: "Notes", confirm: true },
+      gh.ctx,
+    );
+    expect(result).toMatchObject({ deleted: true, deletedFieldId: "PVTF_notes" });
+  });
+
+  it("does not rewrite other failures of the delete", async () => {
+    const gh = fakeGithub([...base, ["deleteProjectV2Field", () => { throw new Error("Resource not accessible"); }]]);
+    await expect(
+      call("delete_project_field", { projectId: PROJECT_ID, fieldName: "Notes", confirm: true }, gh.ctx),
+    ).rejects.toThrow("Resource not accessible");
+  });
+});
+
 describe("restore_field_snapshot", () => {
   const SNAPSHOT = {
     version: 1,

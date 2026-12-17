@@ -1176,6 +1176,34 @@ export async function restoreFieldSnapshot(gql: GraphQLFn, snapshotPath: string)
   };
 }
 
+/**
+ * Data types a custom field can have. A field of any other type (TITLE,
+ * ASSIGNEES, LABELS, MILESTONE, ...) is built in, and GitHub refuses to delete
+ * it: "Only custom fields can be deleted" (seen live).
+ */
+const CUSTOM_FIELD_TYPES = ["TEXT", "NUMBER", "DATE", "SINGLE_SELECT", "MULTI_SELECT", "ITERATION"];
+
+/**
+ * Whether a field is built in, as far as the API lets anyone tell.
+ *
+ * The schema has no flag for it (checked by introspection, 2026-12: a field
+ * exposes id, name, dataType, databaseId, createdAt, updatedAt, isIssueField
+ * and project). The data type settles every built-in field but one: Status is
+ * built in and is an ordinary SINGLE_SELECT. For it the name is the only hint,
+ * and a hint is not enough to refuse a delete, so "likely" only warns.
+ */
+function builtInField(field: ProjectField): "yes" | "likely" | "no" {
+  if (!CUSTOM_FIELD_TYPES.includes(field.dataType)) return "yes";
+  if (field.dataType === "SINGLE_SELECT" && field.name === "Status") return "likely";
+  return "no";
+}
+
+function builtInRefusal(field: ProjectField): string {
+  return `Field '${field.name}' is a built-in field${
+    CUSTOM_FIELD_TYPES.includes(field.dataType) ? "" : ` (${field.dataType})`
+  }, and GitHub only lets custom fields be deleted. Nothing was deleted.`;
+}
+
 export async function deleteProjectField(
   gql: GraphQLFn,
   args: Record<string, unknown>,
@@ -1190,26 +1218,57 @@ export async function deleteProjectField(
     ...counts,
   };
 
+  const builtIn = builtInField(field);
+
   if (args.confirm !== true) {
+    if (builtIn === "yes") {
+      return {
+        deleted: false,
+        canDelete: false,
+        field: summary.field,
+        project: summary.project,
+        ...counts,
+        warning: `${builtInRefusal(field).replace(" Nothing was deleted.", "")} A call with confirm: true would be refused.`,
+      };
+    }
     return {
       deleted: false,
       wouldDelete: summary,
+      ...(builtIn === "likely"
+        ? {
+            warning:
+              `'${field.name}' looks like the project's built-in Status field. GitHub only lets custom fields be deleted, so a call with confirm: true is expected to be refused. ` +
+              `(The API does not say which single-select field is the built-in one, so this goes by the name.)`,
+          }
+        : {}),
       hint: `Deleting the field removes its value from ${counts.itemsWithValue} item${counts.itemsWithValue === 1 ? "" : "s"} and cannot be undone. Call again with confirm: true to delete it.`,
     };
   }
 
-  const result = await gql<any>(
-    `
-    mutation($input: DeleteProjectV2FieldInput!) {
-      deleteProjectV2Field(input: $input) {
-        projectV2Field {
-          ... on ProjectV2FieldCommon { id name }
+  // Certain from the data type alone, so GitHub is not asked.
+  if (builtIn === "yes") throw new Error(builtInRefusal(field));
+
+  let result: any;
+  try {
+    result = await gql<any>(
+      `
+      mutation($input: DeleteProjectV2FieldInput!) {
+        deleteProjectV2Field(input: $input) {
+          projectV2Field {
+            ... on ProjectV2FieldCommon { id name }
+          }
         }
       }
+    `,
+      { input: { fieldId: field.id } },
+    );
+  } catch (error) {
+    // The built-in Status field cannot be told apart beforehand; GitHub's refusal can.
+    if (/only custom fields can be deleted/i.test(errorText(error))) {
+      throw new Error(builtInRefusal(field));
     }
-  `,
-    { input: { fieldId: field.id } },
-  );
+    throw error;
+  }
   return {
     deleted: true,
     ...summary,
