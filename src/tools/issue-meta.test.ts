@@ -774,11 +774,39 @@ describe("blocked-by dependencies", () => {
     );
   });
 
-  it("remove_blocked_by lets the mutation decide when the issue has more than 100 blockers", async () => {
-    const gh = fakeGithub([...routes, blockedByNow([], true)]);
-    const result = await meta("remove_blocked_by", { issue: "o/r#31", blockedBy: 23 }, gh.ctx);
-    expect(gh.mutations()).toHaveLength(1);
-    expect(result).toMatchObject({ changed: true, removed: "o/r#23" });
+  // GitHub accepts the removal of a blocker that is not there without an error
+  // (seen live), so beyond the first 100 blockers only the count can tell.
+  it("remove_blocked_by goes by the blocker count when the issue has more than 100 blockers", async () => {
+    const removal = (totalCount: number): Route => [
+      /removeBlockedBy/,
+      () => ({ removeBlockedBy: { issue: { ...payload.issue, blockedBy: { totalCount, nodes: [] } } } }),
+    ];
+    const before: Route = [
+      /query BlockedByNow/,
+      () => ({ node: { blockedBy: { totalCount: 101, nodes: [], pageInfo: { hasNextPage: true } } } }),
+    ];
+
+    const removed = fakeGithub([removal(100), lookupRoute, before]);
+    const first = await meta("remove_blocked_by", { issue: "o/r#31", blockedBy: 23 }, removed.ctx);
+    expect(removed.mutations()).toHaveLength(1);
+    expect(first).toMatchObject({ changed: true, removed: "o/r#23" });
+
+    const absent = fakeGithub([removal(101), lookupRoute, before]);
+    const second = await meta("remove_blocked_by", { issue: "o/r#31", blockedBy: 23 }, absent.ctx);
+    expect(absent.mutations()).toHaveLength(1);
+    expect(second).toMatchObject({ changed: false, notPresent: "o/r#23" });
+    expect(second).not.toHaveProperty("removed");
+  });
+
+  it("does not turn a failed removal into a success", async () => {
+    const gh = fakeGithub([
+      [/removeBlockedBy/, () => { throw new Error("Target issue has already been taken"); }],
+      lookupRoute,
+      blockedByNow([BLOCKER]),
+    ]);
+    await expect(meta("remove_blocked_by", { issue: "o/r#31", blockedBy: 23 }, gh.ctx)).rejects.toThrow(
+      /already been taken/
+    );
   });
 
   it("refuses pull requests, self-blocking and a missing blocker", async () => {

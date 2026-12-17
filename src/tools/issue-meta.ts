@@ -814,7 +814,7 @@ async function changeBlockedBy(
       `
       query BlockedByNow($id: ID!) {
         node(id: $id) {
-          ... on Issue { blockedBy(first: 100) { ${BLOCKED_BY_NODES} pageInfo { hasNextPage } } }
+          ... on Issue { blockedBy(first: 100) { totalCount ${BLOCKED_BY_NODES} pageInfo { hasNextPage } } }
         }
       }
     `,
@@ -823,16 +823,17 @@ async function changeBlockedBy(
     return result?.node?.blockedBy;
   };
   /** Nothing to do: the dependency is already as asked. Success, with `changed: false`. */
-  const unchanged = (nodes: any[] | undefined) => ({
-    number: target.number,
-    url: target.url,
+  const unchanged = (nodes: any[] | undefined, issue?: any) => ({
+    number: issue?.number ?? target.number,
+    url: issue?.url ?? target.url,
     changed: false,
     [mode === "add" ? "alreadyPresent" : "notPresent"]: blockingName,
     blockedBy: listed(nodes),
   });
 
-  // Asking twice must not fail: GitHub answers a repeated add with a bare
-  // "Target issue has already been taken" (seen live).
+  // Asking twice must not fail, or claim a change. GitHub answers a repeated
+  // add with a bare "Target issue has already been taken", and accepts the
+  // removal of a blocker that is not there without a word (both seen live).
   const before = await readBlockedBy();
   const isBlocking = (before?.nodes ?? []).some((node: any) => node?.id === blocking.id);
   // Beyond 100 blockers the read cannot rule the blocker out, so the mutation decides.
@@ -849,7 +850,7 @@ async function changeBlockedBy(
           issue {
             number
             url
-            blockedBy(first: 100) { ${BLOCKED_BY_NODES} }
+            blockedBy(first: 100) { totalCount ${BLOCKED_BY_NODES} }
           }
         }
       }
@@ -858,11 +859,21 @@ async function changeBlockedBy(
     );
   } catch (error) {
     // Lost a race with another writer, or the blocker was beyond the first 100.
-    if (!ALREADY_AS_ASKED[mode].test(errorMessage(error))) throw error;
+    if (mode !== "add" || !ALREADY_BLOCKING.test(errorMessage(error))) throw error;
     return unchanged((await readBlockedBy())?.nodes);
   }
 
   const issue = result[mutation].issue;
+  // Only reachable with more than 100 blockers: the removal was accepted, and
+  // the count says whether anything went.
+  if (
+    mode === "remove" &&
+    !isBlocking &&
+    typeof before?.totalCount === "number" &&
+    issue?.blockedBy?.totalCount === before.totalCount
+  ) {
+    return unchanged(issue.blockedBy.nodes, issue);
+  }
   return {
     number: issue?.number ?? target.number,
     url: issue?.url ?? target.url,
@@ -874,11 +885,8 @@ async function changeBlockedBy(
 
 const BLOCKED_BY_NODES = `nodes { id number title url repository { nameWithOwner } }`;
 
-/** GitHub's wording when the dependency is already there (add) or not there (remove). */
-const ALREADY_AS_ASKED = {
-  add: /already been taken/i,
-  remove: /REMOVE_PLACEHOLDER/i,
-};
+/** GitHub's wording when the blocker is already there: "Target issue has already been taken". */
+const ALREADY_BLOCKING = /already been taken/i;
 
 async function setIssueType(gql: GraphQLFn, args: Record<string, unknown>) {
   const ref = issueRefFromArgs(args);
