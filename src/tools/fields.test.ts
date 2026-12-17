@@ -543,6 +543,7 @@ describe("update_project_field", () => {
       intact: 4,
       wiped: 0,
       restored: 0,
+      restoredViaUnarchive: 0,
       restoredByOption: {},
       failed: [],
       clearedByRemoval: 0,
@@ -642,8 +643,83 @@ describe("update_project_field", () => {
       wiped: 2,
       restored: 1,
       restoredByOption: { Todo: 1 },
-      failed: [{ itemId: "i4", label: "Issue #4", optionNames: ["Done"] }],
+      failed: [{ itemId: "i4", label: "Issue #4", optionNames: ["Done"], reason: "boom" }],
     });
+  });
+
+  // Seen live: GitHub rejects a field update on an archived item, so the
+  // restore has to take the item out of the archive for one write.
+  it("restores an archived item by unarchiving it, setting the value and archiving it again", async () => {
+    let reads = 0;
+    let i1Archived = true;
+    const gh = fakeGithub([
+      ["fields(first: 100)", () => fieldsResponse()],
+      [
+        "fieldValueByName",
+        () => (++reads === 1 ? itemsResponse(VALUES) : itemsResponse({ ...VALUES, i1: null, i4: null })),
+      ],
+      ["updateProjectV2Field(", echoUpdate("keep")],
+      [
+        "updateProjectV2ItemFieldValue",
+        (v) => {
+          if (v.input.itemId === "i1" && i1Archived) {
+            throw new Error("The item is archived and cannot be updated");
+          }
+          return { updateProjectV2ItemFieldValue: { projectV2Item: { id: "x" } } };
+        },
+      ],
+      ["unarchiveProjectV2Item", () => ((i1Archived = false), { unarchiveProjectV2Item: { item: { id: "i1" } } })],
+      ["archiveProjectV2Item", () => ((i1Archived = true), { archiveProjectV2Item: { item: { id: "i1" } } })],
+    ]);
+    const result = await call(
+      "update_project_field",
+      { projectId: PROJECT_ID, fieldName: "Status", addOptions: [{ name: "Blocked" }] },
+      gh.ctx,
+    );
+
+    expect(result.values).toMatchObject({
+      wiped: 2,
+      restored: 2,
+      restoredViaUnarchive: 1,
+      failed: [],
+    });
+    expect(i1Archived).toBe(true);
+    const item = { projectId: PROJECT_ID, itemId: "i1" };
+    const value = { ...item, fieldId: STATUS_ID, value: { singleSelectOptionId: "o-todo" } };
+    expect(
+      gh.mutations().filter((c) => c.variables.input.itemId === "i1").map((c) => c.variables.input),
+    ).toEqual([value, item, value, item]);
+  });
+
+  it("reports an archived item it could not put back in the archive", async () => {
+    let reads = 0;
+    let attempts = 0;
+    const gh = fakeGithub([
+      ["fields(first: 100)", () => fieldsResponse()],
+      [
+        "fieldValueByName",
+        () => (++reads === 1 ? itemsResponse(VALUES) : itemsResponse({ ...VALUES, i1: null })),
+      ],
+      ["updateProjectV2Field(", echoUpdate("keep")],
+      [
+        "updateProjectV2ItemFieldValue",
+        () => {
+          if (++attempts === 1) throw new Error("The item is archived and cannot be updated");
+          return { updateProjectV2ItemFieldValue: { projectV2Item: { id: "x" } } };
+        },
+      ],
+      ["unarchiveProjectV2Item", () => ({ unarchiveProjectV2Item: { item: { id: "i1" } } })],
+      ["archiveProjectV2Item", () => { throw new Error("nope"); }],
+    ]);
+    const result = await call(
+      "update_project_field",
+      { projectId: PROJECT_ID, fieldName: "Status", addOptions: [{ name: "Blocked" }] },
+      gh.ctx,
+    );
+    expect(result.values.restored).toBe(0);
+    expect(result.values.failed).toHaveLength(1);
+    expect(result.values.failed[0].reason).toContain("The value was set");
+    expect(result.values.failed[0].reason).toContain("could not be archived again: nope");
   });
 
   it("refuses to remove an option items hold unless confirmRemoval is given", async () => {
@@ -924,7 +1000,14 @@ describe("restore_field_snapshot", () => {
       assignmentsRestored: {
         restored: 1,
         byOption: { Todo: 1 },
-        failed: [{ itemId: "i2", label: "Issue #2", optionNames: ["Gone"] }],
+        failed: [
+          {
+            itemId: "i2",
+            label: "Issue #2",
+            optionNames: ["Gone"],
+            reason: "The field no longer has the option 'Gone'",
+          },
+        ],
       },
     });
   });

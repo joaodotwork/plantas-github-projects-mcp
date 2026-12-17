@@ -608,52 +608,119 @@ export interface OptionValueEntry {
   optionNames: string[];
   /** Names as they were before the change, when a rename or removal altered them. */
   originalOptionNames?: string[];
+  /** Why the value could not be applied. Only on entries reported as failed. */
+  reason?: string;
 }
 
-/** Set select values on items, mapping option names to the field's current option IDs. */
+const SET_ITEM_VALUE_MUTATION = `
+  mutation($input: UpdateProjectV2ItemFieldValueInput!) {
+    updateProjectV2ItemFieldValue(input: $input) { projectV2Item { id } }
+  }`;
+
+const UNARCHIVE_ITEM_MUTATION = `
+  mutation($input: UnarchiveProjectV2ItemInput!) {
+    unarchiveProjectV2Item(input: $input) { item { id } }
+  }`;
+
+const ARCHIVE_ITEM_MUTATION = `
+  mutation($input: ArchiveProjectV2ItemInput!) {
+    archiveProjectV2Item(input: $input) { item { id } }
+  }`;
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Set select values on items, mapping option names to the field's current option IDs.
+ *
+ * GitHub refuses `updateProjectV2ItemFieldValue` on an archived item ("The item
+ * is archived and cannot be updated", seen live), so such an item is
+ * unarchived, set and archived again. `rearchived` counts those.
+ */
 export async function applyOptionValues(
   gql: GraphQLFn,
   target: { projectId: string; fieldId: string; dataType: string },
   entries: OptionValueEntry[],
   currentOptions: Array<{ id: string; name: string }>,
-): Promise<{ restored: number; failed: OptionValueEntry[]; byOption: CountsByOption }> {
+): Promise<{
+  restored: number;
+  rearchived: number;
+  failed: OptionValueEntry[];
+  byOption: CountsByOption;
+}> {
   const idByName = new Map(currentOptions.map((o) => [o.name, o.id]));
   const failed: OptionValueEntry[] = [];
   const done: OptionValueEntry[] = [];
+  let rearchived = 0;
 
   for (const entry of entries) {
     const ids = entry.optionNames.map((name) => idByName.get(name));
     if (ids.length === 0 || ids.some((id) => !id)) {
-      failed.push(entry);
+      const missing = entry.optionNames.filter((name) => !idByName.has(name));
+      failed.push({
+        ...entry,
+        reason:
+          missing.length > 0
+            ? `The field no longer has the option${missing.length === 1 ? "" : "s"} ${missing.map((n) => `'${n}'`).join(", ")}`
+            : "No option recorded for this item",
+      });
       continue;
     }
     const value =
       target.dataType === "MULTI_SELECT"
         ? { multiSelectOptionIds: ids }
         : { singleSelectOptionId: ids[0] };
+    const itemRef = { projectId: target.projectId, itemId: entry.itemId };
+    const setValue = () =>
+      gql<any>(SET_ITEM_VALUE_MUTATION, {
+        input: { ...itemRef, fieldId: target.fieldId, value },
+      });
+
     try {
-      await gql<any>(
-        `
-        mutation($input: UpdateProjectV2ItemFieldValueInput!) {
-          updateProjectV2ItemFieldValue(input: $input) { projectV2Item { id } }
-        }
-      `,
-        {
-          input: {
-            projectId: target.projectId,
-            itemId: entry.itemId,
-            fieldId: target.fieldId,
-            value,
-          },
-        },
-      );
+      await setValue();
       done.push(entry);
-    } catch {
-      failed.push(entry);
+      continue;
+    } catch (error) {
+      const reason = errorText(error);
+      if (!/archived/i.test(reason)) {
+        failed.push({ ...entry, reason });
+        continue;
+      }
+    }
+
+    // Archived item: take it out of the archive for the length of one write.
+    try {
+      await gql<any>(UNARCHIVE_ITEM_MUTATION, { input: itemRef });
+    } catch (error) {
+      failed.push({ ...entry, reason: `The item is archived and could not be unarchived: ${errorText(error)}` });
+      continue;
+    }
+    let setError: string | null = null;
+    try {
+      await setValue();
+    } catch (error) {
+      setError = errorText(error);
+    }
+    try {
+      await gql<any>(ARCHIVE_ITEM_MUTATION, { input: itemRef });
+    } catch (error) {
+      failed.push({
+        ...entry,
+        reason:
+          `${setError ? `The value was not set (${setError})` : "The value was set"}, but the item was unarchived for it and could not be archived again: ${errorText(error)}`,
+      });
+      continue;
+    }
+    if (setError) {
+      failed.push({ ...entry, reason: setError });
+    } else {
+      done.push(entry);
+      rearchived += 1;
     }
   }
 
-  return { restored: done.length, failed, byOption: countByOption(done) };
+  return { restored: done.length, rearchived, failed, byOption: countByOption(done) };
 }
 
 function sameNames(a: string[], b: string[]): boolean {
@@ -1009,6 +1076,7 @@ export async function updateProjectField(
       intact: assignments.length - wiped.length,
       wiped: wiped.length,
       restored: restore.restored,
+      restoredViaUnarchive: restore.rearchived,
       restoredByOption: restore.byOption,
       failed: restore.failed,
       clearedByRemoval: clearedByRemoval.length,

@@ -102,7 +102,13 @@ interface Call {
   variables: any;
 }
 
-function fakeGithub(overrides: { failMutation?: (input: any) => string | undefined } = {}) {
+function fakeGithub(
+  overrides: {
+    failMutation?: (input: any) => string | undefined;
+    /** Mutations that answer with a null payload, as GitHub does for a no-op. */
+    nullPayload?: string[];
+  } = {},
+) {
   const calls: Call[] = [];
   const gql = vi.fn(async (query: string, variables: any = {}) => {
     calls.push({ query, variables });
@@ -139,6 +145,7 @@ function fakeGithub(overrides: { failMutation?: (input: any) => string | undefin
           },
         },
       };
+      if (overrides.nullPayload?.includes(name)) return { [name]: null };
       return { [name]: payloads[name] };
     }
 
@@ -749,6 +756,27 @@ describe("archive_item / unarchive_item", () => {
       { name: "archiveProjectV2Item", input: { projectId: "PVT_1", itemId: "PVTI_issue" } },
       { name: "unarchiveProjectV2Item", input: { projectId: "PVT_1", itemId: "PVTI_issue" } },
     ]);
+  });
+
+  // Seen live: archiving an archived item (or unarchiving one that is not)
+  // returns `{ archiveProjectV2Item: null }` with no error.
+  it("reports a no-op when GitHub answers with a null payload", async () => {
+    const { ctx } = fakeGithub({
+      nullPayload: ["archiveProjectV2Item", "unarchiveProjectV2Item"],
+    });
+
+    const again = await call(ctx, "unarchive_item", { itemId: "PVTI_issue" });
+    expect(again).toMatchObject({
+      success: true,
+      changed: false,
+      itemId: "PVTI_issue",
+      isArchived: false,
+    });
+    expect(again.message).toContain("already");
+
+    // The fake item is not archived, so a null answer to archive is not a success.
+    const odd = await call(ctx, "archive_item", { projectNumber: 5, issue: "octo/app#42" });
+    expect(odd).toMatchObject({ success: false, changed: false, isArchived: false });
   });
 
   it("dryRun runs no mutation", async () => {

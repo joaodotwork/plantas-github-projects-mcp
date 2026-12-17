@@ -1093,8 +1093,22 @@ export const itemTools: ToolModule = [
       };
       if (args.dryRun === true) return jsonResult({ dryRun: true, item, wouldRun: planned });
       const result = await run(ctx.graphql, planned);
+      // GitHub answers with a null payload and no error when the item is
+      // already in the requested state (seen live).
+      if (!result?.item) {
+        const current = await loadItem(ctx.graphql, item.itemId);
+        return jsonResult({
+          success: current.isArchived === true,
+          changed: false,
+          itemId: item.itemId,
+          projectId: item.projectId,
+          isArchived: current.isArchived,
+          message: "The item was already archived; nothing changed.",
+        });
+      }
       return jsonResult({
         success: true,
+        changed: true,
         itemId: result.item.id,
         projectId: item.projectId,
         isArchived: result.item.isArchived,
@@ -1115,8 +1129,22 @@ export const itemTools: ToolModule = [
       };
       if (args.dryRun === true) return jsonResult({ dryRun: true, item, wouldRun: planned });
       const result = await run(ctx.graphql, planned);
+      // GitHub answers with a null payload and no error when the item is
+      // already in the requested state (seen live).
+      if (!result?.item) {
+        const current = await loadItem(ctx.graphql, item.itemId);
+        return jsonResult({
+          success: current.isArchived === false,
+          changed: false,
+          itemId: item.itemId,
+          projectId: item.projectId,
+          isArchived: current.isArchived,
+          message: "The item was already not archived; nothing changed.",
+        });
+      }
       return jsonResult({
         success: true,
+        changed: true,
         itemId: result.item.id,
         projectId: item.projectId,
         isArchived: result.item.isArchived,
