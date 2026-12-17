@@ -1,6 +1,8 @@
-import { graphql } from "@octokit/graphql";
+import type { GraphQLFn } from "../lib/graphql.js";
+import { jsonResult } from "../lib/result.js";
+import type { ToolModule } from "./registry.js";
 
-export type GraphQLFn = typeof graphql;
+export type { GraphQLFn };
 
 export interface UpdateItemStatusInput {
   projectId: string;
@@ -116,3 +118,38 @@ export async function updateItemStatus(
     statusOptionId: statusOption.id,
   };
 }
+
+export const statusTools: ToolModule = [
+  {
+    definition: {
+      name: "update_item_status",
+      description:
+        "Update the status of a project item using human-readable status values. Automatically resolves field and option IDs.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          projectId: {
+            type: "string",
+            description: "Project node ID (e.g., PVT_kwHOAwJiCM4BNC20)",
+          },
+          itemId: {
+            type: "string",
+            description: "Project item node ID (e.g., PVTI_lAHOAwJiCM4BNC20...)",
+          },
+          status: {
+            type: "string",
+            description:
+              "Human-readable status value (e.g., 'Todo', 'In Progress', 'Done')",
+          },
+        },
+        required: ["projectId", "itemId", "status"],
+      },
+    },
+    handler: async (args, ctx) => {
+      const input = args as unknown as UpdateItemStatusInput;
+      const result = await updateItemStatus(ctx.graphql, input);
+
+      return jsonResult(result);
+    },
+  },
+];

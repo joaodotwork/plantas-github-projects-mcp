@@ -1,6 +1,8 @@
-import { graphql } from "@octokit/graphql";
+import type { GraphQLFn } from "../lib/graphql.js";
+import { jsonResult } from "../lib/result.js";
+import type { ToolModule } from "./registry.js";
 
-export type GraphQLFn = typeof graphql;
+export type { GraphQLFn };
 
 export interface SetIssueMilestoneInput {
   owner: string;
@@ -143,3 +145,109 @@ export async function setIssueMilestone(
     milestone: updated.milestone ?? null,
   };
 }
+
+interface MilestoneInput {
+  owner: string;
+  repo: string;
+  title: string;
+  description?: string;
+  dueOn?: string;
+}
+
+export const milestoneTools: ToolModule = [
+  {
+    definition: {
+      name: "create_milestone",
+      description:
+        "Create a milestone in a repository. Returns the milestone number and ID.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          owner: {
+            type: "string",
+            description: "Repository owner",
+          },
+          repo: {
+            type: "string",
+            description: "Repository name",
+          },
+          title: {
+            type: "string",
+            description: "Milestone title",
+          },
+          description: {
+            type: "string",
+            description: "Milestone description (optional)",
+          },
+          dueOn: {
+            type: "string",
+            description: "Due date in ISO 8601 format (optional)",
+          },
+        },
+        required: ["owner", "repo", "title"],
+      },
+    },
+    handler: async (args, ctx) => {
+      const input = args as unknown as MilestoneInput;
+
+      // GitHub GraphQL API does not have a createMilestone mutation.
+      // Use the REST API instead: POST /repos/{owner}/{repo}/milestones
+      const body: Record<string, unknown> = {
+        title: input.title,
+      };
+      if (input.description) {
+        body.description = input.description;
+      }
+      if (input.dueOn) {
+        body.due_on = input.dueOn;
+      }
+
+      const milestone = await ctx.rest<Record<string, unknown>>(
+        "POST",
+        `/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/milestones`,
+        body
+      );
+
+      return jsonResult({
+        number: milestone.number,
+        title: milestone.title,
+        id: milestone.node_id,
+      });
+    },
+  },
+  {
+    definition: {
+      name: "set_issue_milestone",
+      description:
+        "Set or change the milestone on an existing issue or pull request. Pass milestoneNumber: null to clear it.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          owner: {
+            type: "string",
+            description: "Repository owner",
+          },
+          repo: {
+            type: "string",
+            description: "Repository name",
+          },
+          issueNumber: {
+            type: "number",
+            description: "Issue or pull request number",
+          },
+          milestoneNumber: {
+            type: ["number", "null"],
+            description:
+              "Milestone number to assign, or null to remove the current milestone",
+          },
+        },
+        required: ["owner", "repo", "issueNumber", "milestoneNumber"],
+      },
+    },
+    handler: async (args, ctx) => {
+      const input = args as unknown as SetIssueMilestoneInput;
+      const result = await setIssueMilestone(ctx.graphql, input);
+      return jsonResult(result);
+    },
+  },
+];
