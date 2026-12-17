@@ -127,7 +127,7 @@ The device flow is used only when `GITHUB_CLIENT_ID` is set and no environment t
 
 - The first tool call returns a verification URL, a code and the time the code expires. Authorize in the browser, then call the tool again. The call does not wait for you: polling happens in the background, and a code that has expired is replaced by a new one on the next call.
 - The requested scopes are `read:project`, `project` and `repo`.
-- The token is stored as plain JSON in `~/.config/github-projects-mcp/credentials.json`, file mode `0600` in a `0700` directory. It is not encrypted.
+- The token is stored as plain JSON in `~/.config/github-projects-mcp/credentials.json`, file mode `0600` in a `0700` directory (a directory that already exists is tightened to `0700` when the token is saved). It is not encrypted.
 - OAuth App tokens do not expire and have no refresh token. If the stored token is revoked, the next call starts a new device flow.
 - The device flow is supported for github.com only, not for a `GH_HOST` that points elsewhere.
 - `GITHUB_CLIENT_SECRET` is not read. The `credentials.enc` and `config.json` files written by 1.x are ignored: never read, migrated or deleted.
@@ -264,7 +264,19 @@ Two kinds of change can detach values from items, so the server writes a snapsho
 
 In both cases the call fails before mutating anything if the snapshot cannot be written, the values are checked or re-applied after the mutation, and the restore tools are idempotent. Snapshot files are not deleted by the server.
 
-Archived items are part of both snapshots. GitHub refuses to set a field on an archived item, so a restore unarchives such an item, sets the value and archives it again; the result counts these (`rearchived`, or `restoredViaUnarchive` in `update_project_field`). A value that could not be restored is listed under `failed`, for select fields with a `reason`.
+Archived items are part of both snapshots. GitHub refuses to set a field on an archived item, so a restore unarchives such an item, sets the value and archives it again; the result counts these (`rearchived`, or `restoredViaUnarchive` in `update_project_field`).
+
+**A restore is verified.** An accepted write is not taken as proof: after writing the values back, the server reads the written items again and compares them with the snapshot. A value that is not there is written again, at most twice, with a one second pause before each retry. This applies to `add_iteration`, `update_iteration`, `restore_iteration_snapshot`, `restore_field_snapshot` and the restore step of `update_project_field`. The restore report says what happened:
+
+| Field | Meaning |
+|---|---|
+| `restored` | Writes the API accepted and the read did not contradict |
+| `verified` | Of those, how many the read confirmed on the item. Equal to `restored` unless the read itself failed |
+| `retried` | Values that were missing at the first check and were written again |
+| `failed` | Values that are not in place: the API refused the write, the iteration or option no longer exists, or the value was still missing after the retries. Each entry has a `reason`, which names the snapshot file to replay when a replay can help |
+| `unverified`, `verificationError` | Present only when the verifying read failed: the writes were accepted but could not be checked |
+
+When every value is in place at the first check, the verification costs one extra read (one per 100 items) and no pause. It narrows the window in which a lost value goes unnoticed; it cannot rule out a value that disappears after the check, so on a board that matters compare the result with a fresh `list_project_items`.
 
 ## Tool reference
 
@@ -328,14 +340,14 @@ Archived items are part of both snapshots. GitHub refuses to set a field on an a
 |---|---|---|
 | `create_project_field` | Creates a custom field of type `TEXT`, `NUMBER`, `DATE`, `SINGLE_SELECT` or `MULTI_SELECT`. Returns the field ID and option IDs. For an iteration field use `create_iteration_field`. | project, `name`*, `dataType`*, `options` (array of `{ name, color, description }`, required for select types) |
 | `update_project_field` | Renames a field, or edits the options of a select field, Status included: add, rename, recolor, re-describe, remove, reorder. Existing options keep their IDs; item values are snapshotted first, checked afterwards and restored if any were lost. | project, `fieldId` or `fieldName`, `name`, `addOptions`, `updateOptions`, `removeOptions`, `optionOrder`, `confirmRemoval`, `dryRun` |
-| `delete_project_field` | Deletes a custom field and every item's value for it. Built-in fields cannot be deleted. | project, `fieldId` or `fieldName`, `confirm` |
+| `delete_project_field` | Deletes a custom field and every item's value for it. Built-in fields cannot be deleted: the preview says so, and for Status (which the API cannot tell from a custom single-select) it warns by name. | project, `fieldId` or `fieldName`, `confirm` |
 | `restore_field_snapshot` | Re-applies a snapshot written by `update_project_field`, by option name. It overwrites later edits to the recorded items. | `snapshotPath`* |
 
 ### Iterations (`src/tools/iterations.ts`)
 
 | Tool | What it does | Key inputs |
 |---|---|---|
-| `create_iteration_field` | Creates an iteration field with its iterations in one mutation. | `projectId`*, `fieldName`*, `duration`*, `startDate`*, `iterations`* (array of `{ title, startDate, duration }`) |
+| `create_iteration_field` | Creates an iteration field with its iterations in one mutation. Iterations already in the past are returned under `completedIterations`. | `projectId`*, `fieldName`*, `duration`*, `startDate`*, `iterations`* (array of `{ title, startDate, duration }`) |
 | `add_iteration` | Adds an iteration to an existing field, preserving item assignments. | `projectId`*, `fieldId`*, `title`*, `startDate`*, `duration`*, `dryRun` |
 | `update_iteration` | Changes an iteration's title, start date or duration, preserving item assignments. | `projectId`*, `fieldId`*, `iterationId`*, `title`, `startDate`, `duration`, `dryRun` |
 | `assign_issue_to_iteration` | Assigns an issue or pull request to an iteration by iteration ID. `set_item_field_value` does the same by iteration title. | `fieldId`*, `iterationId`*, and either `itemId` + `projectId`, or `owner` + `repo` + `issueNumber` + `projectNumber` |
@@ -373,13 +385,13 @@ Values accepted by `fields` and `value`: a string for text, a number for number,
 | `create_issue` | Creates an issue, optionally with a milestone, labels, assignees, issue type, parent issue and placement on one or more boards. | `owner`*, `repo`*, `title`*, `body`*, `milestoneNumber`, `labels` (names), `labelIds`, `assignees`, `issueType`, `parentIssue`, `projects` (array of `{ owner, number, status }`) |
 | `update_issue` | Changes the title, body or state of an issue or pull request. Closes an issue with a reason, or reopens it. | issue, `title`, `body`, `state` (`open`, `closed`), `stateReason` (`completed`, `not_planned`, `duplicate`), `duplicateOf` |
 | `set_issue_type` | Sets or clears the issue type by name. Issues only. | issue, `type`* (a type name, or `null` to clear) |
-| `add_labels` | Adds labels by name. Existing labels are kept. | issue, `labels`*, `createMissing` |
-| `remove_labels` | Removes labels by name. Other labels are kept. | issue, `labels`* |
+| `add_labels` | Adds labels by name. Existing labels are kept. Reports `added` and `alreadyPresent`. | issue, `labels`*, `createMissing` |
+| `remove_labels` | Removes labels by name. Other labels are kept. Reports `removed` and `notPresent`. | issue, `labels`* |
 | `set_labels` | Replaces all labels. An empty array removes every label. | issue, `labels`*, `createMissing` |
-| `add_assignees` | Assigns users by login. Existing assignees are kept. | issue, `assignees`* |
-| `remove_assignees` | Unassigns users by login. | issue, `assignees`* |
-| `add_blocked_by` | Marks an issue as blocked by another issue. Returns everything it is blocked by. | issue, `blockedBy`* |
-| `remove_blocked_by` | Removes a blocked-by dependency. | issue, `blockedBy`* |
+| `add_assignees` | Assigns users by login. Existing assignees are kept. Reports `added` and `alreadyPresent`. | issue, `assignees`* |
+| `remove_assignees` | Unassigns users by login. Reports `removed` and `notPresent`. | issue, `assignees`* |
+| `add_blocked_by` | Marks an issue as blocked by another issue. Returns everything it is blocked by. Idempotent: an existing blocker gives `changed: false`. | issue, `blockedBy`* |
+| `remove_blocked_by` | Removes a blocked-by dependency. Idempotent: a blocker that is not there gives `changed: false`. | issue, `blockedBy`* |
 
 ### Milestones (`src/tools/milestones.ts`)
 
@@ -429,8 +441,9 @@ GitHub has no mutation for a single iteration: the whole iteration configuration
 1. Snapshot every item-to-iteration value and write it to disk under `~/.config/github-projects-mcp/iteration-snapshots/`. If the file cannot be written, the call fails before mutating anything.
 2. Replace the configuration.
 3. Re-apply the assignments by iteration title, one mutation per assigned item. Archived items are included: each is unarchived for the write and archived again.
+4. Read the written items back and write again any whose iteration is not there. See [Snapshots](#snapshots).
 
-The result includes `snapshotPath` and `assignmentsRestored: { restored, failed, byIteration }`, so a partial restore is visible. On a large board the restore takes minutes; if the process dies in that window the values are not recoverable from the API, and the snapshot is replayed with `restore_iteration_snapshot`. That tool re-applies assignments against the field's current iteration IDs, read fresh; the IDs in the file are only there for a person reading it.
+The result includes `snapshotPath` and `assignmentsRestored: { restored, verified, retried, failed, byIteration }`, so a partial restore is visible. On a large board the restore takes minutes; if the process dies in that window the values are not recoverable from the API, and the snapshot is replayed with `restore_iteration_snapshot`. That tool re-applies assignments against the field's current iteration IDs, read fresh; the IDs in the file are only there for a person reading it.
 
 - **Titles must be unique.** The restore is keyed by title, the only identifier that survives the mutation. A call that would leave two iterations with the same title is refused.
 - **Renames are remapped.** When `update_iteration` changes a title, items on that iteration follow it to the new title.
@@ -463,7 +476,7 @@ Comparing `assignments.byIteration` from the dry run with `assignmentsRestored.b
 
 ### Select field options
 
-`update_project_field` sends the existing option IDs back to GitHub, which is what keeps item values attached when options are renamed, recolored or reordered. It does not rely on that alone: when options change it snapshots the item values to `~/.config/github-projects-mcp/field-snapshots/` first, re-reads them after the mutation, and restores any that went missing. A rename of the field itself changes no option and writes no snapshot. Removing an option that items hold clears that value from those items and needs `confirmRemoval: true`.
+`update_project_field` sends the existing option IDs back to GitHub, which is what keeps item values attached when options are renamed, recolored or reordered. It does not rely on that alone: when options change it snapshots the item values to `~/.config/github-projects-mcp/field-snapshots/` first, re-reads them after the mutation, restores any that went missing, and verifies that restore with another read (see [Snapshots](#snapshots)). A rename of the field itself changes no option and writes no snapshot. Removing an option that items hold clears that value from those items and needs `confirmRemoval: true`.
 
 This was checked against the live API in December 2026, on a single-select field, on the built-in Status field and on a multi-select field: adding, renaming, recoloring, re-describing, reordering and removing options kept every option ID and every item value, archived items included, and the restore step had nothing to do (`optionIdsPreserved: true`, `wiped: 0`). The same update sent without option IDs gave every option a new ID and emptied the field on every item, which `restore_field_snapshot` then put back. So the IDs are what preserves the values, and the snapshot is a safety net that has not been needed so far.
 
