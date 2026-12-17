@@ -12,7 +12,8 @@ import {
   type ToolRegistry,
 } from "./tools/index.js";
 
-export const SERVER_VERSION = "1.7.0";
+/** Must equal `version` in package.json; src/docs.test.ts fails when they differ. */
+export const SERVER_VERSION = "2.0.0";
 
 /** The parts of `AuthSession` the server uses; tests pass a fake. */
 export type ServerSession = Pick<
