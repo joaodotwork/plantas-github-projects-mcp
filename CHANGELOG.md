@@ -2,6 +2,10 @@
 
 Versions before 2.0.0 are described in the [GitHub releases](https://github.com/joaodotwork/plantas-github-projects-mcp/releases) and the commit history.
 
+## 2.0.1
+
+- Added `server.json` and the `mcpName` field in `package.json`, so the server can be listed in the official MCP Registry as `io.github.joaodotwork/plantas-github-projects-mcp`. No code changes.
+
 ## 2.0.0
 
 Authentication was reworked around the GitHub CLI, and the toolset grew from 19 tools to 68. Existing tools keep their names and inputs. [INSTALL.md](INSTALL.md#upgrading-from-1x) has the upgrade steps.

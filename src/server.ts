@@ -13,7 +13,7 @@ import {
 } from "./tools/index.js";
 
 /** Must equal `version` in package.json; src/docs.test.ts fails when they differ. */
-export const SERVER_VERSION = "2.0.0";
+export const SERVER_VERSION = "2.0.1";
 
 /** The parts of `AuthSession` the server uses; tests pass a fake. */
 export type ServerSession = Pick<
