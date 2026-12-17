@@ -264,6 +264,8 @@ Two kinds of change can detach values from items, so the server writes a snapsho
 
 In both cases the call fails before mutating anything if the snapshot cannot be written, the values are checked or re-applied after the mutation, and the restore tools are idempotent. Snapshot files are not deleted by the server.
 
+Archived items are part of both snapshots. GitHub refuses to set a field on an archived item, so a restore unarchives such an item, sets the value and archives it again; the result counts these (`rearchived`, or `restoredViaUnarchive` in `update_project_field`). A value that could not be restored is listed under `failed`, for select fields with a `reason`.
+
 ## Tool reference
 
 68 tools, grouped by area. The source file for each group is given in its heading. Inputs marked with `*` are required; "project", "item" and "issue" refer to the forms in [Conventions](#conventions).
@@ -278,7 +280,7 @@ In both cases the call fails before mutating anything if the snapshot cannot be 
 
 | Tool | What it does | Key inputs |
 |---|---|---|
-| `list_projects` | Lists the projects of a user or organization, or of the authenticated user: number, title, id, url, closed, public, description, item count. | `owner`, `query`, `includeClosed`, pagination |
+| `list_projects` | Lists the projects of a user or organization, or of the authenticated user: number, title, id, url, closed, public, description, item count. With a text `query` and `includeClosed: true` it searches open and closed projects separately and merges them, so `after` is not available in that combination. | `owner`, `query`, `includeClosed`, pagination |
 | `list_project_items` | Lists the items on a board with their field values as a plain object keyed by field name. Filters on the server with the project filter syntax. | project, `query`, `status`, `iteration`, `iterationId`, `archived` (`exclude`, `include`, `only`), `orderDirection`, `includeBody`, pagination |
 | `get_project_item` | Returns one item with all its field values and its body. | item, `includeBody` |
 | `list_project_fields` | Lists every field with id, name and data type; select fields with their options, iteration fields with their iterations. | project |
@@ -290,7 +292,7 @@ In both cases the call fails before mutating anything if the snapshot cannot be 
 
 | Tool | What it does | Key inputs |
 |---|---|---|
-| `create_project` | Creates a project. Returns its ID, number and URL. | `owner`*, `title`*, `description` |
+| `create_project` | Creates a private project. Returns its ID, number and URL. A `description` is stored as the short description with a second call, because GitHub's create mutation has no field for it. | `owner`*, `title`*, `description` |
 | `get_project_info` | Returns the project ID, field IDs and iteration IDs. `list_project_fields` returns the same information with select options, and pages past the first 100 fields. | `owner`*, `projectNumber`* |
 | `update_project_settings` | Changes the title, short description, README or visibility. | `projectId`*, `title`, `shortDescription`, `readme`, `public` |
 | `add_issue_to_project` | Adds an issue to a board by node ID. `add_item_to_project` does the same by reference and for pull requests. | `projectId`*, `issueId`* |
@@ -304,7 +306,7 @@ In both cases the call fails before mutating anything if the snapshot cannot be 
 | `close_project` | Closes a project. It keeps its items, fields and views. | project |
 | `reopen_project` | Reopens a closed project. | project |
 | `delete_project` | Permanently deletes a project. Issues and pull requests stay; draft issues are lost. | project, `confirm`, `confirmTitle` |
-| `copy_project` | Copies a project's structure (fields, views, workflows) into a new project, optionally with its draft issues. Issues and pull requests are not copied. | project, `title`*, `targetOwner`, `includeDraftIssues` |
+| `copy_project` | Copies a project's structure (fields with their options and iterations, views, workflows) into a new private project, optionally with its draft issues and their field values. Workflows arrive disabled. Issues, pull requests, the short description, the README and draft assignees are not copied. The copy is filled in after the call returns, so `itemCount` in the result can still be 0. | project, `title`*, `targetOwner`, `includeDraftIssues` |
 | `mark_project_as_template` | Marks an organization-owned project as a template. | project |
 | `unmark_project_as_template` | Stops an organization-owned project from being a template. | project |
 | `link_project_to_repository` | Links a project to a repository, so it appears on the repository's Projects tab. | project, `repository`* (`owner/repo`) |
@@ -348,7 +350,7 @@ Every tool in this group accepts `dryRun`.
 | `add_item_to_project` | Adds an issue or pull request to a project, optionally setting field values in the same call. Adding something already on the project returns the existing item. | project, `issue` or `contentId`, `fields` |
 | `set_item_field_value` | Sets one or more field values by field name: text, number, date, single select, multi select, iteration. | item, `field` + `value`, or `fields` (object of name to value) |
 | `clear_item_field_value` | Empties one or more fields. Clearing Assignees, Labels or Milestone changes the underlying issue, not only the project. | item, `field` or `fields` (array of names) |
-| `archive_item` | Archives an item. It keeps its field values. | item |
+| `archive_item` | Archives an item. It keeps its field values, but GitHub refuses to change them until it is unarchived. Archiving an archived item returns `changed: false`. | item |
 | `unarchive_item` | Restores an archived item. | item |
 | `delete_item` | Removes an item from a project. The issue or pull request is untouched; a draft issue is deleted for good. | item, `confirm` |
 | `move_item` | Repositions an item after another item, or to the top when neither `afterId` nor `afterIssue` is given. | item, `afterId` or `afterIssue` |
@@ -426,7 +428,7 @@ GitHub has no mutation for a single iteration: the whole iteration configuration
 
 1. Snapshot every item-to-iteration value and write it to disk under `~/.config/github-projects-mcp/iteration-snapshots/`. If the file cannot be written, the call fails before mutating anything.
 2. Replace the configuration.
-3. Re-apply the assignments by iteration title, one mutation per assigned item.
+3. Re-apply the assignments by iteration title, one mutation per assigned item. Archived items are included: each is unarchived for the write and archived again.
 
 The result includes `snapshotPath` and `assignmentsRestored: { restored, failed, byIteration }`, so a partial restore is visible. On a large board the restore takes minutes; if the process dies in that window the values are not recoverable from the API, and the snapshot is replayed with `restore_iteration_snapshot`. That tool re-applies assignments against the field's current iteration IDs, read fresh; the IDs in the file are only there for a person reading it.
 
@@ -463,11 +465,18 @@ Comparing `assignments.byIteration` from the dry run with `assignmentsRestored.b
 
 `update_project_field` sends the existing option IDs back to GitHub, which is what keeps item values attached when options are renamed, recolored or reordered. It does not rely on that alone: when options change it snapshots the item values to `~/.config/github-projects-mcp/field-snapshots/` first, re-reads them after the mutation, and restores any that went missing. A rename of the field itself changes no option and writes no snapshot. Removing an option that items hold clears that value from those items and needs `confirmRemoval: true`.
 
+This was checked against the live API in December 2026, on a single-select field, on the built-in Status field and on a multi-select field: adding, renaming, recoloring, re-describing, reordering and removing options kept every option ID and every item value, archived items included, and the restore step had nothing to do (`optionIdsPreserved: true`, `wiped: 0`). The same update sent without option IDs gave every option a new ID and emptied the field on every item, which `restore_field_snapshot` then put back. So the IDs are what preserves the values, and the snapshot is a safety net that has not been needed so far.
+
+When a call both renames an option and reorders, `optionOrder` takes the new name.
+
 ## Known API limits
 
 These are limits of GitHub's API, not of this server. The tools report them instead of failing silently.
 
 - **Built-in workflows** can be listed and deleted, not created, edited, enabled or disabled. A deleted workflow can only be rebuilt in the GitHub UI.
+- **Built-in workflows act on what the tools do.** A new project has "Auto-close issue" and "Item closed" enabled: setting Status to Done closes the issue, and closing an issue sets its Status to Done. `list_project_workflows` shows what is enabled.
+- **Built-in fields cannot be deleted**, Status included: GitHub answers "Only custom fields can be deleted". The last view of a project cannot be deleted either.
+- **An archived item's fields cannot be changed** until it is unarchived.
 - **Views**: the name, layout, filter and visible fields can be set. Sorting, grouping, the board's column field and slicing cannot; `list_project_views` returns them read-only and they are changed in the GitHub UI.
 - **Item position is project-global.** `move_item` changes the item's rank in the project's manual order, which every view shares and which shows only in views without a sort. It does not move an item between board columns; that is the Status (or other grouping) field.
 - **Templates are organization-only.** `mark_project_as_template` rejects a user-owned project.

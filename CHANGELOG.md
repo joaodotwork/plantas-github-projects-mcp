@@ -46,6 +46,22 @@ Three device-flow bugs that together made a working login fail after a while:
 
 Also fixed: tool calls sent with no `arguments` are accepted.
 
+Found by running the tools against a live throwaway project, and fixed:
+
+- `add_iteration` and `update_iteration` lost the iteration of archived items for good: the snapshot left archived items out, and GitHub refuses a field update on an archived item. Archived items are now snapshotted, and restored by unarchiving them for one write.
+- `restore_field_snapshot`, and the restore step of `update_project_field`, failed on archived items for the same reason. Fixed in the same way; a failed entry now carries a `reason`.
+- `archive_item` on an already archived item crashed on GitHub's empty answer. It now returns `changed: false`.
+- `create_project` accepted a `description` and dropped it. It is now stored as the short description.
+- `list_projects` with a text `query` and `includeClosed: true` returned open projects only.
+- `remove_labels` suggested `createMissing`, which it does not have.
+
 ### Verification status
 
-At the time of writing, the read tools and every dry-run and lookup path were run against the live GitHub API. The write tools added in 2.0.0 are covered by unit tests and by introspection of the live GraphQL schema; their mutations had not been run against live data. Use `dryRun` and the unconfirmed form of the delete tools before the first real call on a board that matters.
+In December 2026 the tools were run end to end against the live GitHub API, on a throwaway user-owned project and scratch issues that were deleted afterwards. Each write was checked with an independent read.
+
+- **Run live:** every read tool (with draft, archived, number, date, multi-select and iteration values), and every write tool except the ones listed below. That includes `create_project_field` for all five types (multi-select fields are accepted on a user account), every value type through `set_item_field_value`, `copy_project`, `delete_project`, the view, workflow and status update tools, and `set_issue_type` on a user-owned repository.
+- **Select options:** adding, renaming, recoloring, reordering and removing options through `update_project_field` kept option IDs and item values in every case. See [Select field options](README.md#select-field-options).
+- **Not run live:** `link_project_to_team`, `unlink_project_from_team`, `update_project_collaborators`, `mark_project_as_template` and `unmark_project_as_template` (they need an organization), `create_milestone` and `set_issue_milestone`, the pull request paths of the issue tools, and clearing a Milestone that is set. The automatic restore inside `update_project_field` never ran, because no value was lost; `restore_field_snapshot` was run against values wiped on purpose. The `create_project` description fix is covered by unit tests only. These remain covered by unit tests and by introspection of the live schema.
+- **Seen once, not explained:** in one of nine `add_iteration` runs, one restored value was missing afterwards although the call reported it restored. Replaying the snapshot with `restore_iteration_snapshot` put it back. Compare the result with a fresh `list_project_items` on a board that matters.
+
+Use `dryRun` and the unconfirmed form of the delete tools before the first real call on a board that matters.
