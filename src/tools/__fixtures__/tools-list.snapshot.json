@@ -106,7 +106,7 @@
     },
     {
       "name": "create_issue",
-      "description": "Create an issue with optional milestone and labels. Returns the issue number and URL.",
+      "description": "Create an issue with optional milestone, labels, assignees, issue type, parent issue and projects. Returns the issue number and URL.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -143,6 +143,45 @@
               "type": "string"
             },
             "description": "Array of usernames to assign (optional)"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of label names to assign, case-insensitive (optional; combined with labelIds)"
+          },
+          "issueType": {
+            "type": "string",
+            "description": "Issue type name, e.g. Task, Bug or Feature (optional)"
+          },
+          "parentIssue": {
+            "type": "string",
+            "description": "Parent issue, to create this as its sub-issue: a number in the same repository, owner/repo#123 or an issue URL (optional)"
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "string",
+                  "description": "Project owner (username or org); defaults to the repository owner"
+                },
+                "number": {
+                  "type": "number",
+                  "description": "Project number"
+                },
+                "status": {
+                  "type": "string",
+                  "description": "Status to set on the new item, e.g. Todo (optional)"
+                }
+              },
+              "required": [
+                "number"
+              ]
+            },
+            "description": "ProjectsV2 boards to add the issue to (optional)"
           }
         },
         "required": [
@@ -354,7 +393,7 @@
     },
     {
       "name": "get_repository_info",
-      "description": "Get repository ID, label IDs, and milestone info. Useful for gathering IDs needed for other operations.",
+      "description": "Get repository ID, label IDs, milestone info and available issue types. Useful for gathering IDs needed for other operations.",
       "inputSchema": {
         "type": "object",
         "properties": {
