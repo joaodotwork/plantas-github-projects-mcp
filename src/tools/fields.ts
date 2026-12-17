@@ -5,6 +5,7 @@ import type { GraphQLFn } from "../lib/graphql.js";
 import { paginateQuery } from "../lib/paginate.js";
 import { resolveProjectId } from "../lib/resolve.js";
 import { jsonResult } from "../lib/result.js";
+import { readItemFieldValues, verifyAndRetry } from "../lib/verify-restore.js";
 import type { ToolModule } from "./registry.js";
 
 /**
@@ -549,6 +550,15 @@ async function readItems(
   return nodes;
 }
 
+/** The option(s) in a select field value as the API returns it; none for no value. */
+function valueOptions(value: any): Array<{ id: string; name: string }> {
+  if (!value) return [];
+  if (Array.isArray(value.options)) return value.options;
+  return value.name != null || value.optionId != null
+    ? [{ id: value.optionId, name: value.name }]
+    : [];
+}
+
 /**
  * Every item's value for a select field, archived items included. Items with
  * no value are left out.
@@ -560,13 +570,7 @@ export async function snapshotOptionValues(
 ): Promise<OptionAssignment[]> {
   const out: OptionAssignment[] = [];
   for (const node of await readItems(gql, projectId, fieldName)) {
-    const value = node.fieldValueByName;
-    if (!value) continue;
-    const options: Array<{ id: string; name: string }> = Array.isArray(value.options)
-      ? value.options
-      : value.name != null || value.optionId != null
-        ? [{ id: value.optionId, name: value.name }]
-        : [];
+    const options = valueOptions(node.fieldValueByName);
     if (options.length === 0) continue;
     out.push({
       itemId: node.id,
@@ -637,35 +641,49 @@ function errorText(error: unknown): string {
  * GitHub refuses `updateProjectV2ItemFieldValue` on an archived item ("The item
  * is archived and cannot be updated", seen live), so such an item is
  * unarchived, set and archived again. `rearchived` counts those.
+ *
+ * The writes are then verified: the items are read back, and any whose value
+ * is not in place is written again (see src/lib/verify-restore.ts). `restored`
+ * counts accepted writes the read did not contradict, `verified` those it
+ * confirmed, `retried` those that needed another write; an item still without
+ * its value after the retries is in `failed`.
  */
 export async function applyOptionValues(
   gql: GraphQLFn,
-  target: { projectId: string; fieldId: string; dataType: string },
+  target: {
+    projectId: string;
+    fieldId: string;
+    /** The field's current name: the verifying read addresses the field by name. */
+    fieldName: string;
+    dataType: string;
+    /** Named in the reason of an entry that is still missing. */
+    snapshotPath?: string;
+  },
   entries: OptionValueEntry[],
   currentOptions: Array<{ id: string; name: string }>,
 ): Promise<{
   restored: number;
+  verified: number;
+  retried: number;
   rearchived: number;
   failed: OptionValueEntry[];
   byOption: CountsByOption;
+  unverified?: number;
+  verificationError?: string;
 }> {
   const idByName = new Map(currentOptions.map((o) => [o.name, o.id]));
   const failed: OptionValueEntry[] = [];
-  const done: OptionValueEntry[] = [];
-  let rearchived = 0;
+  const written: OptionValueEntry[] = [];
+  const rearchivedItems = new Set<string>();
 
-  for (const entry of entries) {
+  /** One write. Returns null when the value was set, otherwise why it was not. */
+  const write = async (entry: OptionValueEntry): Promise<string | null> => {
     const ids = entry.optionNames.map((name) => idByName.get(name));
     if (ids.length === 0 || ids.some((id) => !id)) {
       const missing = entry.optionNames.filter((name) => !idByName.has(name));
-      failed.push({
-        ...entry,
-        reason:
-          missing.length > 0
-            ? `The field no longer has the option${missing.length === 1 ? "" : "s"} ${missing.map((n) => `'${n}'`).join(", ")}`
-            : "No option recorded for this item",
-      });
-      continue;
+      return missing.length > 0
+        ? `The field no longer has the option${missing.length === 1 ? "" : "s"} ${missing.map((n) => `'${n}'`).join(", ")}`
+        : "No option recorded for this item";
     }
     const value =
       target.dataType === "MULTI_SELECT"
@@ -679,22 +697,17 @@ export async function applyOptionValues(
 
     try {
       await setValue();
-      done.push(entry);
-      continue;
+      return null;
     } catch (error) {
       const reason = errorText(error);
-      if (!/archived/i.test(reason)) {
-        failed.push({ ...entry, reason });
-        continue;
-      }
+      if (!/archived/i.test(reason)) return reason;
     }
 
     // Archived item: take it out of the archive for the length of one write.
     try {
       await gql<any>(UNARCHIVE_ITEM_MUTATION, { input: itemRef });
     } catch (error) {
-      failed.push({ ...entry, reason: `The item is archived and could not be unarchived: ${errorText(error)}` });
-      continue;
+      return `The item is archived and could not be unarchived: ${errorText(error)}`;
     }
     let setError: string | null = null;
     try {
@@ -705,22 +718,53 @@ export async function applyOptionValues(
     try {
       await gql<any>(ARCHIVE_ITEM_MUTATION, { input: itemRef });
     } catch (error) {
-      failed.push({
-        ...entry,
-        reason:
-          `${setError ? `The value was not set (${setError})` : "The value was set"}, but the item was unarchived for it and could not be archived again: ${errorText(error)}`,
-      });
-      continue;
+      return `${setError ? `The value was not set (${setError})` : "The value was set"}, but the item was unarchived for it and could not be archived again: ${errorText(error)}`;
     }
-    if (setError) {
-      failed.push({ ...entry, reason: setError });
-    } else {
-      done.push(entry);
-      rearchived += 1;
-    }
+    if (setError) return setError;
+    rearchivedItems.add(entry.itemId);
+    return null;
+  };
+
+  for (const entry of entries) {
+    const reason = await write(entry);
+    if (reason === null) written.push(entry);
+    else failed.push({ ...entry, reason });
   }
 
-  return { restored: done.length, rearchived, failed, byOption: countByOption(done) };
+  const outcome = await verifyAndRetry<OptionValueEntry, any>({
+    entries: written,
+    read: (itemIds) =>
+      readItemFieldValues(
+        gql,
+        itemIds,
+        target.fieldName,
+        `__typename
+              ... on ProjectV2ItemFieldSingleSelectValue { name optionId }
+              ... on ProjectV2ItemFieldMultiSelectValue { options { id name } }`,
+      ),
+    matches: (entry, current) => sameNames(valueOptions(current).map((o) => o.name), entry.optionNames),
+    rewrite: async (entry) => {
+      const reason = await write(entry);
+      if (reason !== null) throw new Error(reason);
+    },
+    recovery: target.snapshotPath
+      ? `Run restore_field_snapshot with ${target.snapshotPath}`
+      : undefined,
+  });
+  for (const { entry, reason } of outcome.missing) failed.push({ ...entry, reason });
+
+  const restored = [...outcome.verified, ...outcome.unverified];
+  return {
+    restored: restored.length,
+    verified: outcome.verified.length,
+    retried: outcome.retried.length,
+    rearchived: rearchivedItems.size,
+    failed,
+    byOption: countByOption(restored),
+    ...(outcome.verificationError
+      ? { unverified: outcome.unverified.length, verificationError: outcome.verificationError }
+      : {}),
+  };
 }
 
 function sameNames(a: string[], b: string[]): boolean {
@@ -1061,7 +1105,7 @@ export async function updateProjectField(
   );
   const restore = await applyOptionValues(
     gql,
-    { projectId, fieldId: field.id, dataType: field.dataType },
+    { projectId, fieldId: field.id, fieldName: updated.name, dataType: field.dataType, snapshotPath },
     wiped,
     freshOptions,
   );
@@ -1076,6 +1120,11 @@ export async function updateProjectField(
       intact: assignments.length - wiped.length,
       wiped: wiped.length,
       restored: restore.restored,
+      verified: restore.verified,
+      retried: restore.retried,
+      ...(restore.verificationError
+        ? { unverified: restore.unverified, verificationError: restore.verificationError }
+        : {}),
       restoredViaUnarchive: restore.rearchived,
       restoredByOption: restore.byOption,
       failed: restore.failed,
@@ -1107,7 +1156,13 @@ export async function restoreFieldSnapshot(gql: GraphQLFn, snapshotPath: string)
   }
   const restore = await applyOptionValues(
     gql,
-    { projectId: snapshot.projectId, fieldId: field.id, dataType: field.dataType },
+    {
+      projectId: snapshot.projectId,
+      fieldId: field.id,
+      fieldName: field.name,
+      dataType: field.dataType,
+      snapshotPath,
+    },
     snapshot.assignments,
     field.options,
   );

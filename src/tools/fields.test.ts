@@ -9,6 +9,7 @@ import {
   type FieldOption,
 } from "./fields.js";
 import type { GraphQLFn } from "../lib/graphql.js";
+import { restoreVerification } from "../lib/verify-restore.js";
 import type { ToolContext } from "./registry.js";
 
 vi.mock("fs");
@@ -19,6 +20,9 @@ const mockOs = vi.mocked(os);
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // No real waiting between restore retries.
+  restoreVerification.delayMs = 0;
+  restoreVerification.retries = 2;
   mockOs.homedir.mockReturnValue("/home/test");
 });
 
@@ -26,15 +30,16 @@ beforeEach(() => {
 // A fake GitHub: routes each query to a handler by a substring of its text.
 // ---------------------------------------------------------------------------
 
-type Route = [match: string, respond: (variables: any) => unknown];
+type Call = { query: string; variables: any };
+type Route = [match: string, respond: (variables: any, calls: Call[]) => unknown];
 
 function fakeGithub(routes: Route[]) {
-  const calls: Array<{ query: string; variables: any }> = [];
+  const calls: Call[] = [];
   const graphql = vi.fn(async (query: string, variables: any) => {
     calls.push({ query, variables });
     const route = routes.find(([match]) => query.includes(match));
     if (!route) throw new Error(`Unexpected query: ${query}`);
-    return route[1](variables);
+    return route[1](variables, calls);
   });
   const isMutation = (query: string) => /^\s*mutation/.test(query);
   return {
@@ -148,6 +153,55 @@ const ITEM_VALUE_OK: Route = [
   "updateProjectV2ItemFieldValue",
   () => ({ updateProjectV2ItemFieldValue: { projectV2Item: { id: "x" } } }),
 ];
+
+const VERIFY = "nodes(ids: $ids)";
+
+/**
+ * The read that verifies a restore, answered the way GitHub does when every
+ * write landed: each item holds the option(s) of the last accepted
+ * `updateProjectV2ItemFieldValue` for it. `names` maps option ID to name.
+ * `lost(itemId, read)` says a value did not stick (`read` counts from 1).
+ * Must come before any "fieldValueByName" route: this query contains that too.
+ */
+function verifyRoute(
+  names: Record<string, string>,
+  lost: (itemId: string, read: number) => boolean = () => false,
+): Route {
+  let reads = 0;
+  return [
+    VERIFY,
+    (variables, calls) => {
+      reads += 1;
+      const written = new Map<string, any>();
+      for (const c of calls) {
+        if (c.query.includes("updateProjectV2ItemFieldValue")) {
+          written.set(c.variables.input.itemId, c.variables.input.value);
+        }
+      }
+      return {
+        nodes: (variables.ids as string[]).map((id) => {
+          const value = written.get(id);
+          if (!value || lost(id, reads)) return { id, fieldValueByName: null };
+          return {
+            id,
+            fieldValueByName: value.multiSelectOptionIds
+              ? {
+                  __typename: "ProjectV2ItemFieldMultiSelectValue",
+                  options: value.multiSelectOptionIds.map((o: string) => ({ id: o, name: names[o] })),
+                }
+              : {
+                  __typename: "ProjectV2ItemFieldSingleSelectValue",
+                  optionId: value.singleSelectOptionId,
+                  name: names[value.singleSelectOptionId],
+                },
+          };
+        }),
+      };
+    },
+  ];
+}
+
+const STATUS_NAMES = { "o-todo": "Todo", "o-doing": "In Progress", "o-done": "Done" };
 
 // ---------------------------------------------------------------------------
 
@@ -543,6 +597,8 @@ describe("update_project_field", () => {
       intact: 4,
       wiped: 0,
       restored: 0,
+      verified: 0,
+      retried: 0,
       restoredViaUnarchive: 0,
       restoredByOption: {},
       failed: [],
@@ -582,6 +638,7 @@ describe("update_project_field", () => {
     let reads = 0;
     const gh = fakeGithub([
       ["fields(first: 100)", () => fieldsResponse()],
+      verifyRoute({ "new-0": "Todo", "new-1": "Doing", "new-2": "Done" }),
       [
         "fieldValueByName",
         () => (++reads === 1 ? itemsResponse(VALUES) : itemsResponse({ i1: null, i2: null, i3: null, i4: null, i5: null })),
@@ -601,9 +658,16 @@ describe("update_project_field", () => {
       intact: 0,
       wiped: 4,
       restored: 4,
+      verified: 4,
+      retried: 0,
       restoredByOption: { Todo: 1, Doing: 2, Done: 1 },
       failed: [],
     });
+    // One read verifies the four restores, by item ID and under the field's name.
+    expect(gh.callsTo(VERIFY).map((c) => c.variables)).toEqual([
+      { ids: ["i1", "i2", "i3", "i4"], fieldName: "Status" },
+    ]);
+    expect(gh.calls[gh.calls.length - 1].query).toContain(VERIFY);
 
     const restores = gh.callsTo("updateProjectV2ItemFieldValue");
     expect(restores.map((c) => c.variables.input)).toEqual([
@@ -619,6 +683,7 @@ describe("update_project_field", () => {
     let reads = 0;
     const gh = fakeGithub([
       ["fields(first: 100)", () => fieldsResponse()],
+      verifyRoute(STATUS_NAMES),
       [
         "fieldValueByName",
         () => (++reads === 1 ? itemsResponse(VALUES) : itemsResponse({ ...VALUES, i1: null, i4: null })),
@@ -642,9 +707,13 @@ describe("update_project_field", () => {
       intact: 2,
       wiped: 2,
       restored: 1,
+      verified: 1,
+      retried: 0,
       restoredByOption: { Todo: 1 },
       failed: [{ itemId: "i4", label: "Issue #4", optionNames: ["Done"], reason: "boom" }],
     });
+    // Only the accepted write is verified; the refused one is not retried.
+    expect(gh.callsTo(VERIFY).map((c) => c.variables.ids)).toEqual([["i1"]]);
   });
 
   // Seen live: GitHub rejects a field update on an archived item, so the
@@ -654,6 +723,7 @@ describe("update_project_field", () => {
     let i1Archived = true;
     const gh = fakeGithub([
       ["fields(first: 100)", () => fieldsResponse()],
+      verifyRoute(STATUS_NAMES),
       [
         "fieldValueByName",
         () => (++reads === 1 ? itemsResponse(VALUES) : itemsResponse({ ...VALUES, i1: null, i4: null })),
@@ -680,6 +750,8 @@ describe("update_project_field", () => {
     expect(result.values).toMatchObject({
       wiped: 2,
       restored: 2,
+      verified: 2,
+      retried: 0,
       restoredViaUnarchive: 1,
       failed: [],
     });
@@ -689,6 +761,59 @@ describe("update_project_field", () => {
     expect(
       gh.mutations().filter((c) => c.variables.input.itemId === "i1").map((c) => c.variables.input),
     ).toEqual([value, item, value, item]);
+  });
+
+  it("verifies its own restore: a restored value that did not stick is written again", async () => {
+    let reads = 0;
+    const gh = fakeGithub([
+      ["fields(first: 100)", () => fieldsResponse()],
+      verifyRoute(STATUS_NAMES, (itemId, read) => itemId === "i4" && read === 1),
+      [
+        "fieldValueByName",
+        () => (++reads === 1 ? itemsResponse(VALUES) : itemsResponse({ ...VALUES, i1: null, i4: null })),
+      ],
+      ["updateProjectV2Field(", echoUpdate("keep")],
+      ITEM_VALUE_OK,
+    ]);
+    const result = await call(
+      "update_project_field",
+      { projectId: PROJECT_ID, fieldName: "Status", addOptions: [{ name: "Blocked" }] },
+      gh.ctx,
+    );
+    expect(gh.callsTo("updateProjectV2ItemFieldValue").map((c) => c.variables.input.itemId)).toEqual(["i1", "i4", "i4"]);
+    expect(gh.callsTo(VERIFY).map((c) => c.variables.ids)).toEqual([["i1", "i4"], ["i4"]]);
+    expect(result.values).toMatchObject({ wiped: 2, restored: 2, verified: 2, retried: 1, failed: [] });
+  });
+
+  it("reports a restored value still missing after the retries, with the snapshot to replay", async () => {
+    let reads = 0;
+    const gh = fakeGithub([
+      ["fields(first: 100)", () => fieldsResponse()],
+      verifyRoute(STATUS_NAMES, (itemId) => itemId === "i4"),
+      [
+        "fieldValueByName",
+        () => (++reads === 1 ? itemsResponse(VALUES) : itemsResponse({ ...VALUES, i1: null, i4: null })),
+      ],
+      ["updateProjectV2Field(", echoUpdate("keep")],
+      ITEM_VALUE_OK,
+    ]);
+    const result = await call(
+      "update_project_field",
+      { projectId: PROJECT_ID, fieldName: "Status", addOptions: [{ name: "Blocked" }] },
+      gh.ctx,
+    );
+    expect(gh.callsTo("updateProjectV2ItemFieldValue").map((c) => c.variables.input.itemId)).toEqual(["i1", "i4", "i4", "i4"]);
+    expect(result.values).toMatchObject({ wiped: 2, restored: 1, verified: 1, retried: 1, restoredByOption: { Todo: 1 } });
+    expect(result.values.failed).toEqual([
+      {
+        itemId: "i4",
+        label: "Issue #4",
+        optionNames: ["Done"],
+        reason:
+          "The value is not on the item after 2 retries (every write was accepted by the API). " +
+          `Run restore_field_snapshot with ${result.snapshotPath}`,
+      },
+    ]);
   });
 
   it("reports an archived item it could not put back in the archive", async () => {
@@ -841,6 +966,7 @@ describe("update_project_field", () => {
     let reads = 0;
     const gh = fakeGithub([
       ["fields(first: 100)", () => fieldsResponse([multi])],
+      verifyRoute({ a: "Backend", b: "Web" }),
       ["fieldValueByName", () => (++reads === 1 ? itemsResponse({ i1: [A, B], i2: [B] }) : itemsResponse({ i1: [B], i2: [B] }))],
       [
         "updateProjectV2Field(",
@@ -863,7 +989,8 @@ describe("update_project_field", () => {
     expect(gh.callsTo("updateProjectV2ItemFieldValue").map((c) => c.variables.input)).toEqual([
       { projectId: PROJECT_ID, itemId: "i1", fieldId: "PVTMSF_areas", value: { multiSelectOptionIds: ["a", "b"] } },
     ]);
-    expect(result.values).toMatchObject({ intact: 1, wiped: 1, restored: 1 });
+    expect(result.values).toMatchObject({ intact: 1, wiped: 1, restored: 1, verified: 1, retried: 0, failed: [] });
+    expect(gh.callsTo(VERIFY).map((c) => c.variables)).toEqual([{ ids: ["i1"], fieldName: "Areas" }]);
   });
 
   it("does not mutate when the snapshot cannot be written", async () => {
@@ -988,17 +1115,26 @@ describe("restore_field_snapshot", () => {
 
   it("replays the assignments against the field's current option IDs", async () => {
     mockFs.readFileSync.mockReturnValue(JSON.stringify(SNAPSHOT));
-    const gh = fakeGithub([["fields(first: 100)", () => fieldsResponse()], ITEM_VALUE_OK]);
+    const gh = fakeGithub([
+      ["fields(first: 100)", () => fieldsResponse()],
+      verifyRoute(STATUS_NAMES),
+      ITEM_VALUE_OK,
+    ]);
     const result = await call("restore_field_snapshot", { snapshotPath: "/tmp/s.json" }, gh.ctx);
     expect(gh.mutations().map((c) => c.variables.input)).toEqual([
       { projectId: PROJECT_ID, itemId: "i1", fieldId: STATUS_ID, value: { singleSelectOptionId: "o-todo" } },
     ]);
+    // fields read, one write, one verifying read.
+    expect(gh.calls).toHaveLength(3);
+    expect(gh.callsTo(VERIFY).map((c) => c.variables)).toEqual([{ ids: ["i1"], fieldName: "Status" }]);
     expect(result).toMatchObject({
       snapshotPath: "/tmp/s.json",
       fieldName: "Status",
       assignmentsInSnapshot: 2,
       assignmentsRestored: {
         restored: 1,
+        verified: 1,
+        retried: 0,
         byOption: { Todo: 1 },
         failed: [
           {
@@ -1009,6 +1145,94 @@ describe("restore_field_snapshot", () => {
           },
         ],
       },
+    });
+  });
+
+  const TWO = {
+    ...SNAPSHOT,
+    assignments: [
+      { itemId: "i1", label: "Issue #1", optionNames: ["Todo"] },
+      { itemId: "i2", label: "Issue #2", optionNames: ["Done"] },
+    ],
+  };
+  const sequence = (gh: ReturnType<typeof fakeGithub>) =>
+    gh.calls.slice(1).map((c) =>
+      c.query.includes(VERIFY) ? `verify ${c.variables.ids.join(",")}` : `write ${c.variables.input.itemId}`,
+    );
+
+  it("writes again a value that is missing after the restore, and reports it as retried", async () => {
+    mockFs.readFileSync.mockReturnValue(JSON.stringify(TWO));
+    const gh = fakeGithub([
+      ["fields(first: 100)", () => fieldsResponse()],
+      // i2's first write is accepted but does not stick.
+      verifyRoute(STATUS_NAMES, (itemId, read) => itemId === "i2" && read === 1),
+      ITEM_VALUE_OK,
+    ]);
+    const result = await call("restore_field_snapshot", { snapshotPath: "/tmp/s.json" }, gh.ctx);
+
+    expect(sequence(gh)).toEqual(["write i1", "write i2", "verify i1,i2", "write i2", "verify i2"]);
+    expect(result.assignmentsRestored).toEqual({
+      restored: 2,
+      verified: 2,
+      retried: 1,
+      rearchived: 0,
+      failed: [],
+      byOption: { Todo: 1, Done: 1 },
+    });
+  });
+
+  it("reports a value still missing after the retries under failed, naming the snapshot", async () => {
+    mockFs.readFileSync.mockReturnValue(JSON.stringify(TWO));
+    const gh = fakeGithub([
+      ["fields(first: 100)", () => fieldsResponse()],
+      verifyRoute(STATUS_NAMES, (itemId) => itemId === "i2"),
+      ITEM_VALUE_OK,
+    ]);
+    const result = await call("restore_field_snapshot", { snapshotPath: "/tmp/s.json" }, gh.ctx);
+
+    // Bounded: two retries, then it stops.
+    expect(sequence(gh)).toEqual([
+      "write i1",
+      "write i2",
+      "verify i1,i2",
+      "write i2",
+      "verify i2",
+      "write i2",
+      "verify i2",
+    ]);
+    expect(result.assignmentsRestored).toEqual({
+      restored: 1,
+      verified: 1,
+      retried: 1,
+      rearchived: 0,
+      failed: [
+        {
+          itemId: "i2",
+          label: "Issue #2",
+          optionNames: ["Done"],
+          reason:
+            "The value is not on the item after 2 retries (every write was accepted by the API). " +
+            "Run restore_field_snapshot with /tmp/s.json",
+        },
+      ],
+      byOption: { Todo: 1 },
+    });
+  });
+
+  it("says so when the verifying read fails", async () => {
+    mockFs.readFileSync.mockReturnValue(JSON.stringify(TWO));
+    const gh = fakeGithub([
+      ["fields(first: 100)", () => fieldsResponse()],
+      [VERIFY, () => { throw new Error("502 Bad Gateway"); }],
+      ITEM_VALUE_OK,
+    ]);
+    const result = await call("restore_field_snapshot", { snapshotPath: "/tmp/s.json" }, gh.ctx);
+    expect(result.assignmentsRestored).toMatchObject({
+      restored: 2,
+      verified: 0,
+      unverified: 2,
+      verificationError: "502 Bad Gateway",
+      failed: [],
     });
   });
 

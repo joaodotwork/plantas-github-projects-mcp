@@ -6,6 +6,7 @@ import {
 import type { GraphQLFn } from "../lib/graphql.js";
 import { getProjectId, getProjectItemId } from "../lib/resolve.js";
 import { jsonResult } from "../lib/result.js";
+import { readItemFieldValues, verifyAndRetry } from "../lib/verify-restore.js";
 import type { ToolModule } from "./registry.js";
 
 export type { GraphQLFn };
@@ -465,8 +466,34 @@ const SET_ITERATION_MUTATION = `
         }
       `;
 
+/** An assignment that could not be put back, and why. */
+export interface FailedIterationAssignment extends IterationAssignment {
+  reason: string;
+}
+
+export interface IterationRestoreReport {
+  /** Writes the API accepted and the verifying read did not contradict. */
+  restored: number;
+  /** Of those, how many a read after the restore confirmed on the item. */
+  verified: number;
+  /** How many were not in place at the first check and were written again. */
+  retried: number;
+  /** Not restored: refused by the API, no such iteration, or still missing after the retries. */
+  failed: FailedIterationAssignment[];
+  byIteration: AssignmentsByIteration;
+  /** Archived items unarchived for the write and archived again. Only when non-zero. */
+  rearchived?: number;
+  /** Accepted writes that could not be checked because the verifying read failed. */
+  unverified?: number;
+  verificationError?: string;
+  /** Present whenever something failed or could not be verified: the file to replay. */
+  snapshotPath?: string;
+}
+
 /**
- * Re-apply a snapshot after the field update, mapping old titles to freshly-minted IDs.
+ * Re-apply a snapshot after the field update, mapping old titles to freshly-minted IDs,
+ * then verify: read the items back, and write again any whose iteration is not
+ * there (see src/lib/verify-restore.ts for why an accepted write is not trusted).
  *
  * GitHub refuses a field update on an archived item ("The item is archived and
  * cannot be updated", seen live), so such an item is unarchived, set and
@@ -478,17 +505,12 @@ export async function restoreIterationAssignments(
   fieldId: string,
   snapshot: IterationAssignment[],
   freshIterations: Array<{ id: string; title: string }>,
-): Promise<{
-  restored: number;
-  failed: IterationAssignment[];
-  byIteration: AssignmentsByIteration;
-  rearchived?: number;
-}> {
+  verify: { fieldName: string; snapshotPath?: string },
+): Promise<IterationRestoreReport> {
   const idByTitle = new Map(freshIterations.map((i) => [i.title, i.id]));
-  const failed: IterationAssignment[] = [];
-  const byIteration: AssignmentsByIteration = {};
-  let restored = 0;
-  let rearchived = 0;
+  const failed: FailedIterationAssignment[] = [];
+  const written: IterationAssignment[] = [];
+  const rearchivedItems = new Set<string>();
 
   const itemMutation = (name: string, itemId: string) =>
     graphqlFn<any>(
@@ -500,42 +522,84 @@ export async function restoreIterationAssignments(
       { projectId, itemId },
     );
 
-  for (const entry of snapshot) {
-    const iterationId = idByTitle.get(entry.iterationTitle);
-    if (!iterationId) {
-      failed.push(entry);
-      continue;
-    }
+  /** One write, taking an archived item out of the archive for its length. */
+  const write = async (entry: IterationAssignment): Promise<void> => {
     const setValue = () =>
       graphqlFn<any>(SET_ITERATION_MUTATION, {
         projectId,
         itemId: entry.itemId,
         fieldId,
-        iterationId,
+        iterationId: idByTitle.get(entry.iterationTitle)!,
       });
     try {
+      await setValue();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (!/archived/i.test(reason)) throw error;
+      await itemMutation("unarchiveProjectV2Item", entry.itemId);
       try {
         await setValue();
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        if (!/archived/i.test(reason)) throw error;
-        await itemMutation("unarchiveProjectV2Item", entry.itemId);
-        try {
-          await setValue();
-        } finally {
-          await itemMutation("archiveProjectV2Item", entry.itemId);
-        }
-        rearchived++;
+      } finally {
+        await itemMutation("archiveProjectV2Item", entry.itemId);
       }
-      restored++;
-      byIteration[entry.iterationTitle] =
-        (byIteration[entry.iterationTitle] ?? 0) + 1;
-    } catch {
-      failed.push(entry);
+      rearchivedItems.add(entry.itemId);
+    }
+  };
+
+  for (const entry of snapshot) {
+    if (!idByTitle.has(entry.iterationTitle)) {
+      failed.push({
+        ...entry,
+        reason: `The field has no iteration titled '${entry.iterationTitle}'`,
+      });
+      continue;
+    }
+    try {
+      await write(entry);
+      written.push(entry);
+    } catch (error) {
+      failed.push({
+        ...entry,
+        reason: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
-  return { restored, failed, byIteration, ...(rearchived > 0 ? { rearchived } : {}) };
+  const outcome = await verifyAndRetry<IterationAssignment, { iterationId?: string } | null>({
+    entries: written,
+    read: (itemIds) =>
+      readItemFieldValues(
+        graphqlFn,
+        itemIds,
+        verify.fieldName,
+        "... on ProjectV2ItemFieldIterationValue { iterationId title }",
+      ),
+    matches: (entry, current) =>
+      current?.iterationId === idByTitle.get(entry.iterationTitle),
+    rewrite: write,
+    recovery: verify.snapshotPath
+      ? `Run restore_iteration_snapshot with ${verify.snapshotPath}`
+      : undefined,
+  });
+  for (const { entry, reason } of outcome.missing) failed.push({ ...entry, reason });
+
+  const restored = [...outcome.verified, ...outcome.unverified];
+  const incomplete = failed.length > 0 || outcome.unverified.length > 0;
+  return {
+    restored: restored.length,
+    verified: outcome.verified.length,
+    retried: outcome.retried.length,
+    failed,
+    byIteration: countByIteration(restored),
+    ...(rearchivedItems.size > 0 ? { rearchived: rearchivedItems.size } : {}),
+    ...(outcome.verificationError
+      ? {
+          unverified: outcome.unverified.length,
+          verificationError: outcome.verificationError,
+        }
+      : {}),
+    ...(incomplete && verify.snapshotPath ? { snapshotPath: verify.snapshotPath } : {}),
+  };
 }
 
 export async function addIteration(
@@ -651,6 +715,7 @@ export async function addIteration(
       ...(field.configuration.completedIterations ?? []),
       ...(field.configuration.iterations ?? []),
     ],
+    { fieldName: field.name ?? config.name, snapshotPath },
   );
 
   return { ...field, assignmentsRestored: restoreReport, snapshotPath };
@@ -797,6 +862,7 @@ export async function updateIteration(
       ...(field.configuration.completedIterations ?? []),
       ...(field.configuration.iterations ?? []),
     ],
+    { fieldName: field.name ?? config.name, snapshotPath },
   );
 
   return { ...field, assignmentsRestored: restoreReport, snapshotPath };
@@ -828,6 +894,8 @@ export async function restoreIterationSnapshot(
     snapshot.fieldId,
     snapshot.assignments,
     config.iterations,
+    // The field's current name, not the snapshot's: it may have been renamed since.
+    { fieldName: config.name, snapshotPath },
   );
 
   return {
