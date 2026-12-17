@@ -724,16 +724,34 @@ export async function updateCollaborators(gql: GraphQLFn, args: Record<string, u
     { input: { projectId, collaborators } },
   );
   const connection = result.updateProjectV2Collaborators.collaborators;
-  return {
-    projectId,
-    applied,
-    // The API returns who collaborates, not with which role.
-    collaborators: (connection?.nodes ?? []).filter(Boolean).map((n: any) =>
+  // The API returns who collaborates, not with which role.
+  const listed: Array<{ user: string } | { team: string }> = (connection?.nodes ?? [])
+    .filter(Boolean)
+    .map((n: any) =>
       n.__typename === "Team"
         ? { team: `${n.organization?.login}/${n.slug}` }
         : { user: n.login },
-    ),
+    );
+  // Seen live: the user who created the project is listed whatever role is
+  // sent, NONE included. Say so, since "removed" and "still listed" would
+  // otherwise read as a failure.
+  const key = (c: Record<string, string>) =>
+    (c.user ? `user:${c.user}` : `team:${c.team}`).toLowerCase();
+  const stillListed = applied
+    .filter((a) => a.role === "NONE" && listed.some((c) => key(c) === key(a)))
+    .map(({ role: _role, ...who }) => who);
+  return {
+    projectId,
+    applied,
+    collaborators: listed,
     collaboratorCount: connection?.totalCount,
+    ...(stillListed.length > 0
+      ? {
+          stillListed,
+          note:
+            "Role NONE was accepted, but GitHub still lists these collaborators. It does this for the user who created the project, whose access cannot be removed this way. The API does not return roles, so the effective role cannot be read back.",
+        }
+      : {}),
   };
 }
 

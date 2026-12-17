@@ -589,6 +589,30 @@ describe("update_project_collaborators", () => {
     });
   });
 
+  // Seen live on an organization project: its creator is listed whatever role is sent.
+  it("says so when a collaborator set to NONE is still listed", async () => {
+    const gh = fakeGithub([
+      [
+        "updateProjectV2Collaborators(",
+        () => ({
+          updateProjectV2Collaborators: {
+            collaborators: { totalCount: 1, nodes: [{ __typename: "User", login: "Creator" }] },
+          },
+        }),
+      ],
+      ["user(login: $login)", (v) => ({ user: { id: `U_${v.login}`, login: v.login } })],
+    ]);
+    const result = await call(
+      "update_project_collaborators",
+      { projectId: PROJECT_ID, collaborators: [{ user: "creator", role: "NONE" }, { user: "gone", role: "NONE" }] },
+      gh.ctx,
+    );
+    expect(result.collaborators).toEqual([{ user: "Creator" }]);
+    expect(result.stillListed).toEqual([{ user: "creator" }]);
+    expect(result.note).toContain("still lists");
+    expect(result.note).toContain("created the project");
+  });
+
   it("validates every entry before the first lookup", async () => {
     const gh = fakeGithub([["user(login: $login)", () => ({ user: null })]]);
     const base = { projectId: PROJECT_ID };
