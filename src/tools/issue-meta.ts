@@ -597,6 +597,60 @@ function parseStateReason(value: unknown): StateReason | undefined {
 const LABELS_SELECTION = `labels(first: 100) { totalCount nodes { name } }`;
 const ASSIGNEES_SELECTION = `assignees(first: 100) { nodes { login } }`;
 
+/**
+ * What an add or remove actually changed, from the names held before and
+ * after it. The mutations accept a label or assignee that is already there
+ * (or already gone) without saying so, and echoing the request back would
+ * report a change that did not happen.
+ */
+function reportChange(
+  mode: "add" | "remove",
+  requested: string[],
+  before: string[],
+  after: string[]
+) {
+  const had = new Set(before.map((name) => name.toLowerCase()));
+  const has = new Set(after.map((name) => name.toLowerCase()));
+  const wasThere = (name: string) => had.has(name.toLowerCase());
+  const isThere = (name: string) => has.has(name.toLowerCase());
+  return mode === "add"
+    ? {
+        added: requested.filter((name) => !wasThere(name) && isThere(name)),
+        alreadyPresent: requested.filter(wasThere),
+      }
+    : {
+        removed: requested.filter((name) => wasThere(name) && !isThere(name)),
+        notPresent: requested.filter((name) => !wasThere(name)),
+      };
+}
+
+/** Label names or assignee logins currently on an issue or pull request. */
+async function currentNames(
+  gql: GraphQLFn,
+  id: string,
+  what: "labels" | "assignees"
+): Promise<string[]> {
+  const result = await gql<any>(
+    what === "labels"
+      ? `
+      query($id: ID!) {
+        node(id: $id) {
+          ... on Labelable { ${LABELS_SELECTION} }
+        }
+      }
+    `
+      : `
+      query($id: ID!) {
+        node(id: $id) {
+          ... on Assignable { ${ASSIGNEES_SELECTION} }
+        }
+      }
+    `,
+    { id }
+  );
+  return names(result?.node?.[what], what === "labels" ? "name" : "login");
+}
+
 async function changeLabels(
   gql: GraphQLFn,
   args: Record<string, unknown>,
@@ -619,6 +673,8 @@ async function changeLabels(
   });
   const labelIds = labels.map((label) => label.id);
   const variables = { id: target.id, labelIds };
+  // An issue holds at most 100 labels, so one page is all of them.
+  const before = mode === "set" ? [] : await currentNames(gql, target.id, "labels");
 
   let labelable: any;
   if (mode === "add") {
@@ -684,12 +740,12 @@ async function changeLabels(
   }
 
   const requested = labels.map((label) => label.name);
+  const after = names(labelable?.labels, "name");
   return {
     ...summary(target),
-    ...(mode === "add" ? { added: requested } : {}),
-    ...(mode === "remove" ? { removed: requested } : {}),
+    ...(mode === "set" ? {} : reportChange(mode, requested, before, after)),
     ...(created.length > 0 ? { createdLabels: created } : {}),
-    labels: names(labelable?.labels, "name"),
+    labels: after,
   };
 }
 
@@ -705,6 +761,7 @@ async function changeAssignees(
   const target = await resolveTarget(gql, ref);
   const users = await resolveUsers(gql, logins);
   const variables = { id: target.id, assigneeIds: users.map((user) => user.id) };
+  const before = await currentNames(gql, target.id, "assignees");
 
   const mutation = mode === "add" ? "addAssigneesToAssignable" : "removeAssigneesFromAssignable";
   const result = await gql<any>(
@@ -718,10 +775,11 @@ async function changeAssignees(
     variables
   );
 
+  const after = names(result[mutation].assignable?.assignees, "login");
   return {
     ...summary(target),
-    [mode === "add" ? "added" : "removed"]: users.map((user) => user.login),
-    assignees: names(result[mutation].assignable?.assignees, "login"),
+    ...reportChange(mode, users.map((user) => user.login), before, after),
+    assignees: after,
   };
 }
 
@@ -744,34 +802,83 @@ async function changeBlockedBy(
     throw new Error("An issue cannot be blocked by itself");
   }
 
-  const mutation = mode === "add" ? "addBlockedBy" : "removeBlockedBy";
-  const result = await gql<any>(
-    `
-    mutation($issueId: ID!, $blockingIssueId: ID!) {
-      ${mutation}(input: { issueId: $issueId, blockingIssueId: $blockingIssueId }) {
-        issue {
-          number
-          url
-          blockedBy(first: 100) { nodes { number title url repository { nameWithOwner } } }
+  const blockingName = `${blocking.owner}/${blocking.repo}#${blocking.number}`;
+  const listed = (nodes: any[] | undefined) =>
+    (nodes ?? []).filter(Boolean).map((node: any) => ({
+      issue: `${node.repository?.nameWithOwner}#${node.number}`,
+      title: node.title,
+      url: node.url,
+    }));
+  const readBlockedBy = async () => {
+    const result = await gql<any>(
+      `
+      query BlockedByNow($id: ID!) {
+        node(id: $id) {
+          ... on Issue { blockedBy(first: 100) { ${BLOCKED_BY_NODES} pageInfo { hasNextPage } } }
         }
       }
-    }
-  `,
-    { issueId: target.id, blockingIssueId: blocking.id }
-  );
+    `,
+      { id: target.id }
+    );
+    return result?.node?.blockedBy;
+  };
+  /** Nothing to do: the dependency is already as asked. Success, with `changed: false`. */
+  const unchanged = (nodes: any[] | undefined) => ({
+    number: target.number,
+    url: target.url,
+    changed: false,
+    [mode === "add" ? "alreadyPresent" : "notPresent"]: blockingName,
+    blockedBy: listed(nodes),
+  });
+
+  // Asking twice must not fail: GitHub answers a repeated add with a bare
+  // "Target issue has already been taken" (seen live).
+  const before = await readBlockedBy();
+  const isBlocking = (before?.nodes ?? []).some((node: any) => node?.id === blocking.id);
+  // Beyond 100 blockers the read cannot rule the blocker out, so the mutation decides.
+  const complete = before?.pageInfo?.hasNextPage !== true;
+  if (mode === "add" ? isBlocking : !isBlocking && complete) return unchanged(before?.nodes);
+
+  const mutation = mode === "add" ? "addBlockedBy" : "removeBlockedBy";
+  let result: any;
+  try {
+    result = await gql<any>(
+      `
+      mutation($issueId: ID!, $blockingIssueId: ID!) {
+        ${mutation}(input: { issueId: $issueId, blockingIssueId: $blockingIssueId }) {
+          issue {
+            number
+            url
+            blockedBy(first: 100) { ${BLOCKED_BY_NODES} }
+          }
+        }
+      }
+    `,
+      { issueId: target.id, blockingIssueId: blocking.id }
+    );
+  } catch (error) {
+    // Lost a race with another writer, or the blocker was beyond the first 100.
+    if (!ALREADY_AS_ASKED[mode].test(errorMessage(error))) throw error;
+    return unchanged((await readBlockedBy())?.nodes);
+  }
 
   const issue = result[mutation].issue;
   return {
     number: issue?.number ?? target.number,
     url: issue?.url ?? target.url,
-    [mode === "add" ? "added" : "removed"]: `${blocking.owner}/${blocking.repo}#${blocking.number}`,
-    blockedBy: (issue?.blockedBy?.nodes ?? []).filter(Boolean).map((node: any) => ({
-      issue: `${node.repository?.nameWithOwner}#${node.number}`,
-      title: node.title,
-      url: node.url,
-    })),
+    changed: true,
+    [mode === "add" ? "added" : "removed"]: blockingName,
+    blockedBy: listed(issue?.blockedBy?.nodes),
   };
 }
+
+const BLOCKED_BY_NODES = `nodes { id number title url repository { nameWithOwner } }`;
+
+/** GitHub's wording when the dependency is already there (add) or not there (remove). */
+const ALREADY_AS_ASKED = {
+  add: /already been taken/i,
+  remove: /REMOVE_PLACEHOLDER/i,
+};
 
 async function setIssueType(gql: GraphQLFn, args: Record<string, unknown>) {
   const ref = issueRefFromArgs(args);

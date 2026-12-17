@@ -277,9 +277,14 @@ describe("labels", () => {
       ({ name }) => ({ createLabel: { label: { id: `L_new_${name}`, name } } }),
     ],
   ];
+  /** The read of the labels the issue holds before an add or remove. */
+  const labelsBefore = (names: string[]): Route => [
+    /node\(id: \$id\)[\s\S]*on Labelable/,
+    () => ({ node: labelable(names) }),
+  ];
 
   it("add_labels resolves names case-insensitively and keeps the repository's spelling", async () => {
-    const gh = fakeGithub([...mutationRoutes, lookupRoute, labelsRoute(SMALL_LABELS)]);
+    const gh = fakeGithub([...mutationRoutes, lookupRoute, labelsRoute(SMALL_LABELS), labelsBefore([])]);
     const result = await meta(
       "add_labels",
       { issue: "o/r#31", labels: ["BUG", "Enhancement", "bug"] },
@@ -294,13 +299,60 @@ describe("labels", () => {
       number: 31,
       url: ISSUE.url,
       added: ["bug", "enhancement"],
+      alreadyPresent: [],
       labels: ["bug", "enhancement"],
     });
   });
 
+  // Found in the live run: `added` and `removed` echoed the request, so adding a
+  // label the issue already had, or removing one it did not have, read as a change.
+  it("add_labels tells newly added labels from the ones already there", async () => {
+    const gh = fakeGithub([...mutationRoutes, lookupRoute, labelsRoute(SMALL_LABELS), labelsBefore(["bug"])]);
+    const result = await meta("add_labels", { issue: "o/r#31", labels: ["Bug", "enhancement"] }, gh.ctx);
+    expect(gh.sent(/on Labelable/)[0].variables).toEqual({ id: "I_31" });
+    // The read comes before the write.
+    expect(gh.calls.findIndex((c) => /on Labelable/.test(c.query))).toBeLessThan(
+      gh.calls.findIndex((c) => /addLabelsToLabelable/.test(c.query))
+    );
+    expect(result).toMatchObject({
+      added: ["enhancement"],
+      alreadyPresent: ["bug"],
+      labels: ["bug", "enhancement"],
+    });
+  });
+
+  it("remove_labels tells removed labels from the ones that were not there", async () => {
+    const gh = fakeGithub([
+      ...mutationRoutes,
+      lookupRoute,
+      labelsRoute(SMALL_LABELS),
+      labelsBefore(["bug", "enhancement"]),
+    ]);
+    const result = await meta(
+      "remove_labels",
+      { issue: "o/r#31", labels: ["enhancement", "Good First Issue"] },
+      gh.ctx
+    );
+    expect(gh.mutations()[0].variables).toEqual({ id: "I_31", labelIds: ["L_enh", "L_gfi"] });
+    expect(result).toEqual({
+      type: "Issue",
+      number: 31,
+      url: ISSUE.url,
+      removed: ["enhancement"],
+      notPresent: ["good first issue"],
+      labels: ["bug"],
+    });
+  });
+
+  it("set_labels does not read the labels first", async () => {
+    const gh = fakeGithub([...mutationRoutes, lookupRoute, labelsRoute(SMALL_LABELS)]);
+    await meta("set_labels", { issue: "o/r#31", labels: ["bug"] }, gh.ctx);
+    expect(gh.sent(/on Labelable/)).toHaveLength(0);
+  });
+
   it("finds a label beyond the first 100 by paging", async () => {
     const many = Array.from({ length: 250 }, (_, i) => ({ id: `L_${i}`, name: `label-${i}` }));
-    const gh = fakeGithub([...mutationRoutes, lookupRoute, labelsRoute(many)]);
+    const gh = fakeGithub([...mutationRoutes, lookupRoute, labelsRoute(many), labelsBefore([])]);
     await meta("add_labels", { issue: "o/r#34", labels: ["LABEL-249", "label-100"] }, gh.ctx);
 
     const pages = gh.sent(/labels\(first: \$first/);
@@ -327,7 +379,7 @@ describe("labels", () => {
   });
 
   it("creates missing labels only when createMissing is true", async () => {
-    const gh = fakeGithub([...mutationRoutes, lookupRoute, labelsRoute(SMALL_LABELS)]);
+    const gh = fakeGithub([...mutationRoutes, lookupRoute, labelsRoute(SMALL_LABELS), labelsBefore([])]);
 
     await expect(
       meta("add_labels", { issue: "o/r#31", labels: ["triage"], createMissing: "true" }, gh.ctx)
@@ -347,7 +399,12 @@ describe("labels", () => {
   });
 
   it("remove_labels removes by name and never creates", async () => {
-    const gh = fakeGithub([...mutationRoutes, lookupRoute, labelsRoute(SMALL_LABELS)]);
+    const gh = fakeGithub([
+      ...mutationRoutes,
+      lookupRoute,
+      labelsRoute(SMALL_LABELS),
+      labelsBefore(["bug", "enhancement"]),
+    ]);
     const result = await meta(
       "remove_labels",
       { owner: "o", repo: "r", issueNumber: 31, labels: ["Enhancement"] },
@@ -355,7 +412,7 @@ describe("labels", () => {
     );
     expect(gh.mutations()[0].query).toContain("removeLabelsFromLabelable");
     expect(gh.mutations()[0].variables).toEqual({ id: "I_31", labelIds: ["L_enh"] });
-    expect(result).toMatchObject({ removed: ["enhancement"], labels: ["bug"] });
+    expect(result).toMatchObject({ removed: ["enhancement"], notPresent: [], labels: ["bug"] });
 
     const refusal = meta(
       "remove_labels",
@@ -414,9 +471,14 @@ describe("assignees", () => {
     lookupRoute,
     usersRoute,
   ];
+  /** The read of the assignees before an add or remove. */
+  const assigneesBefore = (logins: string[]): Route => [
+    /node\(id: \$id\)[\s\S]*on Assignable/,
+    () => ({ node: assignable(logins) }),
+  ];
 
   it("add_assignees resolves logins to IDs", async () => {
-    const gh = fakeGithub(routes);
+    const gh = fakeGithub([...routes, assigneesBefore([])]);
     const result = await meta("add_assignees", { issue: "o/r#31", assignees: ["@octocat", "hubot"] }, gh.ctx);
     expect(gh.sent(/user\(login/).map((call) => call.variables.login)).toEqual(["octocat", "hubot"]);
     expect(gh.mutations()[0].variables).toEqual({ id: "I_31", assigneeIds: ["U_octocat", "U_hubot"] });
@@ -425,16 +487,37 @@ describe("assignees", () => {
       number: 31,
       url: ISSUE.url,
       added: ["octocat", "hubot"],
+      alreadyPresent: [],
       assignees: ["octocat", "hubot"],
     });
   });
 
+  it("add_assignees tells new assignees from the ones already assigned", async () => {
+    const gh = fakeGithub([...routes, assigneesBefore(["Octocat"])]);
+    const result = await meta("add_assignees", { issue: "o/r#31", assignees: ["octocat", "hubot"] }, gh.ctx);
+    expect(gh.sent(/on Assignable/)[0].variables).toEqual({ id: "I_31" });
+    expect(result).toMatchObject({ added: ["hubot"], alreadyPresent: ["octocat"] });
+  });
+
   it("remove_assignees works on a pull request", async () => {
-    const gh = fakeGithub(routes);
+    const gh = fakeGithub([...routes, assigneesBefore(["octocat"])]);
     const result = await meta("remove_assignees", { issue: "o/r#34", assignees: "octocat" }, gh.ctx);
     expect(gh.mutations()[0].query).toContain("removeAssigneesFromAssignable");
     expect(gh.mutations()[0].variables).toEqual({ id: "PR_34", assigneeIds: ["U_octocat"] });
-    expect(result).toMatchObject({ type: "PullRequest", removed: ["octocat"], assignees: [] });
+    expect(result).toMatchObject({ type: "PullRequest", removed: ["octocat"], notPresent: [], assignees: [] });
+  });
+
+  it("remove_assignees reports a login that was not assigned as notPresent, not removed", async () => {
+    const gh = fakeGithub([...routes, assigneesBefore([])]);
+    const result = await meta("remove_assignees", { issue: "o/r#31", assignees: ["octocat"] }, gh.ctx);
+    expect(result).toEqual({
+      type: "Issue",
+      number: 31,
+      url: ISSUE.url,
+      removed: [],
+      notPresent: ["octocat"],
+      assignees: [],
+    });
   });
 
   it("names every unknown login and does not write", async () => {
@@ -600,6 +683,12 @@ describe("blocked-by dependencies", () => {
       },
     },
   };
+  const BLOCKER = { id: "I_23", ...payload.issue.blockedBy.nodes[0] };
+  /** The read of what the issue is blocked by, before the write. */
+  const blockedByNow = (nodes: unknown[], hasNextPage = false): Route => [
+    /query BlockedByNow/,
+    () => ({ node: { blockedBy: { nodes, pageInfo: { hasNextPage } } } }),
+  ];
   const routes: Route[] = [
     [/addBlockedBy/, () => ({ addBlockedBy: payload })],
     [/removeBlockedBy/, () => ({ removeBlockedBy: { issue: { ...payload.issue, blockedBy: { nodes: [] } } } })],
@@ -607,22 +696,89 @@ describe("blocked-by dependencies", () => {
   ];
 
   it("add_blocked_by resolves both issues", async () => {
-    const gh = fakeGithub(routes);
+    const gh = fakeGithub([...routes, blockedByNow([])]);
     const result = await meta("add_blocked_by", { issue: "o/r#31", blockedBy: 23 }, gh.ctx);
+    expect(gh.sent(/BlockedByNow/)[0].variables).toEqual({ id: "I_31" });
     expect(gh.mutations()[0].variables).toEqual({ issueId: "I_31", blockingIssueId: "I_23" });
     expect(result).toEqual({
       number: 31,
       url: ISSUE.url,
+      changed: true,
       added: "o/r#23",
       blockedBy: [{ issue: "o/r#23", title: "Blocker", url: "https://gh/o/r/issues/23" }],
     });
   });
 
   it("remove_blocked_by accepts a full reference", async () => {
-    const gh = fakeGithub(routes);
+    const gh = fakeGithub([...routes, blockedByNow([BLOCKER])]);
     const result = await meta("remove_blocked_by", { issue: "o/r#31", blockedBy: "o/r#23" }, gh.ctx);
     expect(gh.mutations()[0].query).toContain("removeBlockedBy");
-    expect(result).toMatchObject({ removed: "o/r#23", blockedBy: [] });
+    expect(result).toMatchObject({ changed: true, removed: "o/r#23", blockedBy: [] });
+  });
+
+  // Found in the live run: a repeated add failed with GitHub's bare
+  // "Target issue has already been taken".
+  it("add_blocked_by is idempotent: an existing blocker is a success with changed: false", async () => {
+    const gh = fakeGithub([...routes, blockedByNow([BLOCKER])]);
+    const result = await meta("add_blocked_by", { issue: "o/r#31", blockedBy: 23 }, gh.ctx);
+    expect(gh.mutations()).toHaveLength(0);
+    expect(result).toEqual({
+      number: 31,
+      url: ISSUE.url,
+      changed: false,
+      alreadyPresent: "o/r#23",
+      blockedBy: [{ issue: "o/r#23", title: "Blocker", url: "https://gh/o/r/issues/23" }],
+    });
+  });
+
+  it("remove_blocked_by is idempotent: a blocker that is not there is a success with changed: false", async () => {
+    const gh = fakeGithub([...routes, blockedByNow([])]);
+    const result = await meta("remove_blocked_by", { issue: "o/r#31", blockedBy: 23 }, gh.ctx);
+    expect(gh.mutations()).toHaveLength(0);
+    expect(result).toEqual({
+      number: 31,
+      url: ISSUE.url,
+      changed: false,
+      notPresent: "o/r#23",
+      blockedBy: [],
+    });
+  });
+
+  it("add_blocked_by turns GitHub's 'already been taken' into changed: false when the read missed it", async () => {
+    let reads = 0;
+    const gh = fakeGithub([
+      [/addBlockedBy/, () => { throw new Error("Target issue has already been taken"); }],
+      lookupRoute,
+      [
+        /query BlockedByNow/,
+        () => ({ node: { blockedBy: { nodes: ++reads === 1 ? [] : [BLOCKER], pageInfo: { hasNextPage: false } } } }),
+      ],
+    ]);
+    const result = await meta("add_blocked_by", { issue: "o/r#31", blockedBy: 23 }, gh.ctx);
+    expect(gh.mutations()).toHaveLength(1);
+    expect(result).toMatchObject({
+      changed: false,
+      alreadyPresent: "o/r#23",
+      blockedBy: [{ issue: "o/r#23", title: "Blocker", url: "https://gh/o/r/issues/23" }],
+    });
+  });
+
+  it("does not swallow other blocked-by failures", async () => {
+    const gh = fakeGithub([
+      [/addBlockedBy/, () => { throw new Error("Resource not accessible by integration"); }],
+      lookupRoute,
+      blockedByNow([]),
+    ]);
+    await expect(meta("add_blocked_by", { issue: "o/r#31", blockedBy: 23 }, gh.ctx)).rejects.toThrow(
+      /Resource not accessible/
+    );
+  });
+
+  it("remove_blocked_by lets the mutation decide when the issue has more than 100 blockers", async () => {
+    const gh = fakeGithub([...routes, blockedByNow([], true)]);
+    const result = await meta("remove_blocked_by", { issue: "o/r#31", blockedBy: 23 }, gh.ctx);
+    expect(gh.mutations()).toHaveLength(1);
+    expect(result).toMatchObject({ changed: true, removed: "o/r#23" });
   });
 
   it("refuses pull requests, self-blocking and a missing blocker", async () => {
