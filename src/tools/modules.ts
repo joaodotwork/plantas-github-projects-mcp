@@ -13,20 +13,30 @@
 import type { ToolModule } from "./registry.js";
 
 import { authTools } from "./auth.js";
+import { fieldTools } from "./fields.js";
+import { issueMetaTools } from "./issue-meta.js";
 import { issueTools } from "./issues.js";
+import { itemTools } from "./items.js";
 import { iterationTools } from "./iterations.js";
 import { milestoneTools } from "./milestones.js";
+import { projectAdminTools } from "./project-admin.js";
 import { projectTools } from "./projects.js";
+import { readTools } from "./read.js";
 import { repositoryTools } from "./repositories.js";
 import { statusTools } from "./status.js";
 import { subissueTools } from "./subissues.js";
 
 export const toolModules: readonly ToolModule[] = [
   authTools,
+  fieldTools,
+  issueMetaTools,
   issueTools,
+  itemTools,
   iterationTools,
   milestoneTools,
+  projectAdminTools,
   projectTools,
+  readTools,
   repositoryTools,
   statusTools,
   subissueTools,
