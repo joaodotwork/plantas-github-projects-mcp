@@ -142,6 +142,42 @@ describe("createIterationField", () => {
 
   // The partial-state hazard from #21/#22: an earlier run left an empty field behind, so the
   // retry must be able to adopt it rather than dead-ending on the duplicate name.
+  // Found in the live run: an iteration already in the past was created but
+  // missing from the result, because GitHub files it under completedIterations.
+  it("returns completed iterations too", async () => {
+    const past = { id: "it-past", title: "Sprint 0", startDate: "2020-01-06", duration: 7 };
+    const gql = vi.fn().mockResolvedValueOnce({
+      createProjectV2Field: {
+        projectV2Field: {
+          id: "field-abc",
+          name: "Sprint",
+          configuration: { duration: 7, startDay: 1, iterations: INPUT.iterations, completedIterations: [past] },
+        },
+      },
+    }) as unknown as GraphQLFn;
+
+    const field = await createIterationField(gql, INPUT);
+
+    const { query } = captureCall(vi.mocked(gql), 0);
+    expect(query).toMatch(/completedIterations\s*\{\s*id\s+title\s+startDate\s+duration\s*\}/);
+    expect(field.configuration.completedIterations).toEqual([past]);
+    expect(field.configuration.iterations).toEqual(INPUT.iterations);
+  });
+
+  it("asks for completed iterations when it adopts a stranded field as well", async () => {
+    const gql = vi.fn()
+      .mockRejectedValueOnce(new Error("Name has already been taken"))
+      .mockResolvedValueOnce({
+        node: { fields: { nodes: [{ id: "field-old", name: "Sprint", configuration: { iterations: [], completedIterations: [] } }] } },
+      })
+      .mockResolvedValueOnce({
+        updateProjectV2Field: { projectV2Field: { id: "field-old", name: "Sprint", configuration: { iterations: [], completedIterations: [] } } },
+      }) as unknown as GraphQLFn;
+
+    await createIterationField(gql, INPUT);
+    expect(captureCall(vi.mocked(gql), 2).query).toMatch(/completedIterations\s*\{\s*id\s+title/);
+  });
+
   it("adopts an existing field of the same name instead of failing on the duplicate", async () => {
     const gql = vi.fn()
       .mockRejectedValueOnce(new Error("Name has already been taken"))

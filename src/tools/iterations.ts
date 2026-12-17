@@ -59,6 +59,12 @@ const ITERATION_FIELD_SELECTION = `
           startDate
           duration
         }
+        completedIterations {
+          id
+          title
+          startDate
+          duration
+        }
       }
     }`;
 
