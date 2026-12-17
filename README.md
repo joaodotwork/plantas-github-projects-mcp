@@ -25,8 +25,8 @@ A Model Context Protocol (MCP) server for automating GitHub Projects v2 workflow
 ### Prerequisites
 
 - Node.js 22+
-- **Option A:** GitHub Personal Access Token (PAT) with `repo` and `project` scopes
-- **Option B:** GitHub OAuth App with Device Flow enabled (auto-refreshing tokens)
+- **Recommended:** the [GitHub CLI](https://cli.github.com), logged in with the `project` scope (`gh auth login -s project,read:org`)
+- **Or:** a GitHub token with `repo` and `project` scopes in an environment variable
 
 ### Quick Start (Recommended)
 
@@ -55,37 +55,51 @@ pnpm run build
 
 ### Authentication
 
-The server supports two authentication methods:
+The server looks for a credential in this order and uses the first one GitHub accepts:
 
-#### Option A: Personal Access Token (simplest)
+1. Environment variables: `GITHUB_PROJECTS_MCP_TOKEN`, then `GITHUB_TOKEN`, then `GH_TOKEN`
+2. The GitHub CLI: `gh auth token` (honours `GH_HOST`)
+3. OAuth device flow, only when `GITHUB_CLIENT_ID` is set (legacy, opt-in)
+
+#### Option A: GitHub CLI (recommended, no configuration)
 
 ```bash
-export GITHUB_TOKEN=ghp_your_token_here
+gh auth login -s project,read:org
+# already logged in but missing the scope:
+gh auth refresh -s project,read:org
 ```
 
-#### Option B: OAuth Device Flow (recommended)
+Nothing else to set. The server asks `gh` for its token when it needs one, keeps it in memory only, and re-reads it if GitHub answers 401, so a later `gh auth login` / `gh auth refresh` is picked up without restarting the server. `gh` is looked up on `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin`.
 
-Uses a GitHub OAuth App with auto-refreshing tokens stored in encrypted local storage. No need to manually manage tokens.
+#### Option B: Token in an environment variable
+
+```bash
+export GITHUB_TOKEN=ghp_your_token_here   # needs repo + project scopes
+```
+
+Use `GITHUB_PROJECTS_MCP_TOKEN` to give this server a different token from the rest of your environment.
+
+#### Option C: OAuth device flow (legacy)
 
 ```bash
 export GITHUB_CLIENT_ID=your_oauth_app_client_id
-export GITHUB_CLIENT_SECRET=your_oauth_app_client_secret
 ```
 
-On first tool call, the server will prompt you to authorize via browser. Authentication is deferred until needed, so the server starts instantly — no risk of timeouts in Claude Code or other MCP hosts. Tokens are stored encrypted at `~/.config/github-projects-mcp/credentials.enc` and refresh automatically.
+Used only when no environment token and no `gh` login works. A tool call returns the verification URL, the code and its expiry immediately; authorize in the browser and call the tool again. The token is stored as plain JSON at `~/.config/github-projects-mcp/credentials.json` (file mode `0600`). An older `credentials.enc` is ignored.
+
+#### Checking and fixing authentication
+
+Authentication happens on the first tool call, so the server always starts and lists its tools. The `auth_status` tool reports the credential source, login, scopes and host (never the token). When no source works, the tool call returns one error listing each source tried, why it failed and the command that fixes it. Failures are not cached: run the fix and call the tool again.
 
 ### Configure Claude
 
 **For Claude Code (CLI):**
 ```bash
-# With PAT
-claude mcp add github-projects --env GITHUB_TOKEN=ghp_your_token_here -- npx -y @joaodotwork/plantas-github-projects-mcp
+# With the GitHub CLI login (no token to configure)
+claude mcp add github-projects -- npx -y @joaodotwork/plantas-github-projects-mcp
 
-# With OAuth
-claude mcp add github-projects \
-  --env GITHUB_CLIENT_ID=your_client_id \
-  --env GITHUB_CLIENT_SECRET=your_client_secret \
-  -- npx -y @joaodotwork/plantas-github-projects-mcp
+# With a token
+claude mcp add github-projects --env GITHUB_TOKEN=ghp_your_token_here -- npx -y @joaodotwork/plantas-github-projects-mcp
 ```
 
 **For Gemini CLI:**
@@ -839,9 +853,10 @@ for (const issueData of issues) {
 
 ### "401 Unauthorized" Error
 
-- **PAT users:** Check that `GITHUB_TOKEN` is set correctly and has `repo` and `project` scopes
-- **OAuth users:** Your token may have expired. Restart the MCP server to trigger a refresh or re-authentication
-- The server validates tokens on first tool call and provides actionable error messages
+- Call the `auth_status` tool: it shows which credential is in use, its scopes, or why each source failed
+- **GitHub CLI:** run `gh auth login -s project,read:org`, or `gh auth refresh -s project,read:org` if the `project` scope is missing
+- **Token in an environment variable:** check it is valid and has `repo` and `project` scopes
+- No restart is needed after fixing the login; the next tool call re-reads the credential
 
 ### "Issue not found in project" Error
 

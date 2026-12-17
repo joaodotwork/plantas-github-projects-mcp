@@ -7,14 +7,7 @@ import {
   ListToolsRequestSchema,
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
-import { graphql } from "@octokit/graphql";
-import {
-  resolveAuthProvider,
-  AuthenticationError,
-  type AuthProvider,
-} from "./auth/index.js";
-import { DeviceFlowPendingError } from "./auth/device-flow-provider.js";
-import { createResilientGraphQL } from "./auth/resilient-client.js";
+import { AuthSession, AuthenticationError } from "./auth/index.js";
 import {
   createIterationField,
   assignIssueToIteration,
@@ -36,64 +29,13 @@ import {
   type SetIssueMilestoneInput,
 } from "./tools/milestones.js";
 
-// Auth provider and resilient GraphQL client (lazily initialized).
-// Initialized to null but typed as non-null because ensureAuthenticated()
-// is always awaited before any tool handler accesses these.
-let authProvider: AuthProvider = null as any;
-let githubGraphQL: typeof graphql = null as any;
-let authResolved = false;
-let authPromise: Promise<void> | null = null;
+const SERVER_VERSION = "1.7.0";
 
-/**
- * Lazily resolve authentication on first tool call.
- * This avoids blocking server startup with device flow polling,
- * which can time out in environments like Claude Code.
- * Subsequent calls return the cached result immediately.
- */
-async function ensureAuthenticated(): Promise<void> {
-  if (authResolved) return; // already authenticated
-
-  if (!authPromise) {
-    authPromise = (async () => {
-      authProvider = await resolveAuthProvider();
-      githubGraphQL = createResilientGraphQL(authProvider);
-
-      // Validate token with a lightweight query
-      const login = await validateToken(githubGraphQL);
-      if (!login) {
-        const providerType = authProvider.type;
-        // Reset so next call retries
-        authProvider = null as any;
-        githubGraphQL = null as any;
-        authPromise = null;
-
-        if (providerType === "pat") {
-          throw new Error(
-            "GITHUB_TOKEN is invalid or expired. Please set a new token and restart.",
-          );
-        }
-        throw new Error(
-          "Stored credentials are invalid. Please restart to re-authenticate.",
-        );
-      }
-
-      authResolved = true;
-      console.error(`Authenticated as ${login} (${authProvider.type})`);
-    })();
-  }
-
-  try {
-    await authPromise;
-  } catch (error) {
-    if (error instanceof DeviceFlowPendingError) {
-      // Device flow is polling in the background — reset authPromise so the
-      // next tool call re-enters resolveAuthProvider, which will await the
-      // in-flight device flow poll (DeviceFlowProvider.pendingAuth).
-      authPromise = null;
-    }
-    throw error;
-  }
-}
+// Credential resolution lives in src/auth/session.ts. Nothing is resolved at
+// startup: the session authenticates on the first tool call, caches only a
+// validated credential (in memory), and re-resolves after a 401.
+const session = new AuthSession();
+const githubGraphQL = session.graphql;
 
 interface ProjectInput {
   owner: string;
@@ -157,6 +99,16 @@ interface ProjectStatusUpdateInput {
 
 // Tool definitions
 const tools: Tool[] = [
+  {
+    name: "auth_status",
+    description:
+      "Show how this server is authenticated to GitHub: credential source (env var name, gh, or device-flow), login, OAuth scopes and host. Read-only; re-checks the credential on every call and never returns the token. Use it to diagnose authentication or missing-scope errors.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    annotations: { readOnlyHint: true },
+  },
   {
     name: "create_project",
     description:
@@ -698,7 +650,7 @@ const tools: Tool[] = [
 const server = new Server(
   {
     name: "github-projects-mcp",
-    version: "1.7.0",
+    version: SERVER_VERSION,
   },
   {
     capabilities: {
@@ -721,25 +673,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   console.error(`📥 ${name}`);
   console.error(`   Args: ${JSON.stringify(args, null, 2).substring(0, 300)}`);
 
-  // Lazily authenticate on first tool call
+  // Authenticate lazily. A failure is returned as a tool error carrying the
+  // full explanation (sources tried, why each failed, how to fix it) and is
+  // never cached: the next call resolves credentials again.
   try {
-    await ensureAuthenticated();
-  } catch (error) {
-    if (error instanceof DeviceFlowPendingError) {
+    if (name === "auth_status") {
+      const status = await session.status();
+      console.error(`✅ ${name} (${Date.now() - startTime}ms)`);
       return {
-        content: [
-          {
-            type: "text",
-            text: [
-              "🔐 GitHub authentication required. Please complete the device flow:",
-              "",
-              `1. Open: ${error.verificationUri}`,
-              `2. Enter code: ${error.userCode}`,
-              "",
-              "After authorizing in the browser, call any tool again to continue.",
-            ].join("\n"),
-          },
-        ],
+        content: [{ type: "text", text: JSON.stringify(status, null, 2) }],
+      };
+    }
+    await session.ensure();
+  } catch (error: any) {
+    if (error instanceof AuthenticationError) {
+      console.error(`❌ ${name} could not authenticate (${Date.now() - startTime}ms)`);
+      return {
+        content: [{ type: "text", text: error.message }],
         isError: true,
       };
     }
@@ -797,9 +747,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           body.due_on = input.dueOn;
         }
 
-        const token = await authProvider.getToken();
+        const token = await session.getToken();
         const response = await fetch(
-          `https://api.github.com/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/milestones`,
+          `${session.restBaseUrl}/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/milestones`,
           {
             method: "POST",
             headers: {
@@ -1392,22 +1342,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     return result;
   } catch (error: any) {
     const elapsed = Date.now() - startTime;
-    // Provide actionable auth error messages
-    if (error instanceof AuthenticationError || error?.status === 401) {
-      const recovery =
-        authProvider.type === "pat"
-          ? "Please set a new GITHUB_TOKEN and restart the server."
-          : "Please restart the MCP server to re-authenticate.";
-      console.error(`❌ ${name} failed (${elapsed}ms): ${error.message}`);
+    // Auth errors already carry the full, actionable message
+    if (error instanceof AuthenticationError) {
+      console.error(`❌ ${name} failed (${elapsed}ms): authentication error`);
       return {
-        content: [
-          {
-            type: "text",
-            text: `Authentication error: ${error.message}. ${recovery}`,
-          },
-        ],
+        content: [{ type: "text", text: error.message }],
         isError: true,
       };
+    }
+    if (error?.status === 401) {
+      session.invalidate();
     }
     console.error(`❌ ${name} failed (${elapsed}ms): ${error.message}`);
     return {
@@ -1466,18 +1410,6 @@ async function getUserId(username: string): Promise<string> {
   return result.user.id;
 }
 
-// Validate token at startup with a lightweight query
-async function validateToken(gql: typeof graphql): Promise<string | null> {
-  try {
-    const result = await gql<{ viewer: { login: string } }>(
-      `query { viewer { login } }`,
-    );
-    return result.viewer.login;
-  } catch {
-    return null;
-  }
-}
-
 // Start the server
 async function main() {
   const transport = new StdioServerTransport();
@@ -1485,7 +1417,7 @@ async function main() {
   // Connect immediately — auth is deferred to first tool call
   // This prevents the server from blocking on device flow polling,
   // which would time out in Claude Code's ~2 min bash timeout.
-  console.error("GitHub Projects MCP Server v1.5.3 starting...");
+  console.error(`GitHub Projects MCP Server v${SERVER_VERSION} starting...`);
   console.error("Auth will be resolved on first tool call.");
 
   await server.connect(transport);

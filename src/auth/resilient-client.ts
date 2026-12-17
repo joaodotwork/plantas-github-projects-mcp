@@ -12,33 +12,46 @@ function isAuthError(error: any): boolean {
   return msg.includes("bad credentials") || msg.includes("unauthorized");
 }
 
+function clientFor(provider: AuthProvider, token: string): GraphQLFn {
+  return graphql.defaults({
+    ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+    headers: { authorization: `token ${token}` },
+  });
+}
+
 /**
- * Creates a GraphQL client that automatically retries on 401 by refreshing the token.
+ * Creates a GraphQL client that, on a 401, asks the provider for a fresh
+ * credential exactly once and retries.
  * Conforms to the GraphQLFn type used by tool modules.
  */
 export function createResilientGraphQL(provider: AuthProvider): GraphQLFn {
   const execute = async (query: string, parameters?: Record<string, any>) => {
     const token = await provider.getToken();
-    const client = graphql.defaults({
-      headers: { authorization: `token ${token}` },
-    });
 
     try {
-      return await client(query, parameters);
+      return await clientFor(provider, token)(query, parameters);
     } catch (error: any) {
       if (!isAuthError(error)) throw error;
 
-      // Attempt refresh and retry once
+      let newToken: string;
       try {
-        const newToken = await provider.refreshToken();
-        const refreshedClient = graphql.defaults({
-          headers: { authorization: `token ${newToken}` },
-        });
-        return await refreshedClient(query, parameters);
+        newToken = await provider.refreshToken(token);
       } catch (refreshError: any) {
         if (refreshError instanceof AuthenticationError) throw refreshError;
         throw new AuthenticationError(
-          `Authentication failed after token refresh. ${getRecoveryMessage(provider)}`,
+          `GitHub rejected the credential (401) and resolving a new one failed: ${refreshError?.message ?? refreshError}`,
+          401,
+        );
+      }
+
+      try {
+        return await clientFor(provider, newToken)(query, parameters);
+      } catch (retryError: any) {
+        // Only a second 401 is an auth failure; anything else is the query's own error.
+        if (!isAuthError(retryError)) throw retryError;
+        throw new AuthenticationError(
+          "GitHub rejected the credential (401) again after re-reading it. " +
+            "Run `gh auth status` to check the login, or call the auth_status tool for details.",
           401,
         );
       }
@@ -48,19 +61,4 @@ export function createResilientGraphQL(provider: AuthProvider): GraphQLFn {
   // GraphQLFn is a callable with .defaults() etc. We only need the callable part
   // since tool modules call it as gql(query, vars).
   return execute as unknown as GraphQLFn;
-}
-
-/**
- * Get the current token for REST API calls, with retry-on-failure support.
- * For the single REST call site (create_milestone), this is simpler than wrapping fetch.
- */
-export async function getTokenWithRefresh(provider: AuthProvider): Promise<string> {
-  return provider.getToken();
-}
-
-function getRecoveryMessage(provider: AuthProvider): string {
-  if (provider.type === "pat") {
-    return "Please set a new GITHUB_TOKEN environment variable and restart the server.";
-  }
-  return "Please restart the MCP server to re-authenticate.";
 }

@@ -1,134 +1,86 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import fs from "fs";
-import path from "path";
-import os from "os";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { loadCredentials, saveCredentials, CREDENTIALS_FILENAME } from "./token-store.js";
 import type { StoredCredentials } from "./types.js";
 
-// We need to mock fs before importing the module
-vi.mock("fs");
-vi.mock("os");
-
-const mockFs = vi.mocked(fs);
-const mockOs = vi.mocked(os);
-
-// Stable mocks for key derivation
-mockOs.hostname.mockReturnValue("test-host");
-mockOs.userInfo.mockReturnValue({ username: "test-user" } as any);
-mockOs.homedir.mockReturnValue("/home/test");
+const credentials: StoredCredentials = {
+  token: "gho_test_token_123",
+  clientId: "Ov23test",
+  host: "github.com",
+  createdAt: "2026-12-17T00:00:00.000Z",
+};
 
 describe("token-store", () => {
+  let root: string;
+  let dir: string;
+
   beforeEach(() => {
-    vi.clearAllMocks();
-    mockOs.hostname.mockReturnValue("test-host");
-    mockOs.userInfo.mockReturnValue({ username: "test-user" } as any);
-    mockOs.homedir.mockReturnValue("/home/test");
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "gpm-store-"));
+    dir = path.join(root, "github-projects-mcp");
   });
 
-  // We test via the actual crypto round-trip by using real fs operations
-  // through a buffer capture approach
-  describe("saveCredentials + loadCredentials round-trip", () => {
-    it("encrypts and decrypts credentials correctly", async () => {
-      let savedBuffer: Buffer | null = null;
-
-      mockFs.existsSync.mockImplementation((p: any) => {
-        const filePath = String(p);
-        if (filePath.includes("credentials.enc")) {
-          return savedBuffer !== null;
-        }
-        if (filePath.includes("config.json")) return false;
-        // CONFIG_DIR
-        return true;
-      });
-
-      mockFs.writeFileSync.mockImplementation((_path: any, data: any) => {
-        savedBuffer = data as Buffer;
-      });
-
-      mockFs.readFileSync.mockImplementation(((p: any) => {
-        if (savedBuffer) return savedBuffer;
-        throw new Error("File not found");
-      }) as any);
-
-      mockFs.mkdirSync.mockReturnValue(undefined as any);
-
-      // Import fresh to get the functions with mocked deps
-      const { saveCredentials, loadCredentials } = await import(
-        "./token-store.js"
-      );
-
-      const credentials: StoredCredentials = {
-        token: "ghu_test_token_123",
-        refreshToken: "ghr_refresh_456",
-        expiresAt: "2026-04-04T00:00:00Z",
-        refreshTokenExpiresAt: "2026-07-03T00:00:00Z",
-        clientId: "Iv1.abc123",
-      };
-
-      saveCredentials(credentials);
-      expect(savedBuffer).not.toBeNull();
-
-      const loaded = loadCredentials();
-      expect(loaded).toEqual(credentials);
-    });
-
-    it("returns null when no credentials file exists", async () => {
-      mockFs.existsSync.mockReturnValue(false);
-
-      const { loadCredentials } = await import("./token-store.js");
-      const result = loadCredentials();
-      expect(result).toBeNull();
-    });
-
-    it("returns null on corrupted data", async () => {
-      mockFs.existsSync.mockImplementation((p: any) => {
-        return String(p).includes("credentials.enc");
-      });
-      mockFs.readFileSync.mockReturnValue(Buffer.from("corrupted-data"));
-
-      const { loadCredentials } = await import("./token-store.js");
-      const result = loadCredentials();
-      expect(result).toBeNull();
-    });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
   });
 
-  describe("legacy migration", () => {
-    it("migrates plaintext config.json to encrypted storage", async () => {
-      let savedBuffer: Buffer | null = null;
-      let deletedFiles: string[] = [];
+  it("round-trips credentials as plain JSON", () => {
+    saveCredentials(credentials, dir);
+    expect(loadCredentials(dir)).toEqual(credentials);
+    const raw = fs.readFileSync(path.join(dir, CREDENTIALS_FILENAME), "utf8");
+    expect(JSON.parse(raw)).toEqual(credentials);
+  });
 
-      mockFs.existsSync.mockImplementation((p: any) => {
-        const filePath = String(p);
-        if (filePath.includes("credentials.enc")) return false;
-        if (filePath.includes("config.json")) return true;
-        return true; // CONFIG_DIR
-      });
+  it.skipIf(process.platform === "win32")(
+    "writes the file 0600 in a 0700 directory",
+    () => {
+      saveCredentials(credentials, dir);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(path.join(dir, CREDENTIALS_FILENAME)).mode & 0o777).toBe(0o600);
+    },
+  );
 
-      mockFs.readFileSync.mockImplementation(((p: any) => {
-        const filePath = String(p);
-        if (filePath.includes("config.json")) {
-          return JSON.stringify({ token: "ghp_legacy_token" });
-        }
-        if (savedBuffer) return savedBuffer;
-        throw new Error("not found");
-      }) as any);
+  it.skipIf(process.platform === "win32")(
+    "tightens the mode of a pre-existing, wider file",
+    () => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, CREDENTIALS_FILENAME), "{}", { mode: 0o644 });
+      saveCredentials(credentials, dir);
+      expect(fs.statSync(path.join(dir, CREDENTIALS_FILENAME)).mode & 0o777).toBe(0o600);
+    },
+  );
 
-      mockFs.writeFileSync.mockImplementation((_path: any, data: any) => {
-        savedBuffer = data as Buffer;
-      });
+  it("does not depend on the hostname (the old key-derivation bug)", () => {
+    saveCredentials(credentials, dir);
+    const original = os.hostname;
+    (os as any).hostname = () => "some-other-network.local";
+    try {
+      expect(loadCredentials(dir)).toEqual(credentials);
+    } finally {
+      (os as any).hostname = original;
+    }
+  });
 
-      mockFs.unlinkSync.mockImplementation((p: any) => {
-        deletedFiles.push(String(p));
-      });
+  it("returns null when nothing is stored", () => {
+    expect(loadCredentials(dir)).toBeNull();
+  });
 
-      mockFs.mkdirSync.mockReturnValue(undefined as any);
+  it("returns null for garbage and leaves the file alone", () => {
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, CREDENTIALS_FILENAME);
+    fs.writeFileSync(file, "\u0000not json");
+    expect(loadCredentials(dir)).toBeNull();
+    expect(fs.existsSync(file)).toBe(true);
+  });
 
-      const { loadCredentials } = await import("./token-store.js");
-      const result = loadCredentials();
-
-      expect(result).not.toBeNull();
-      expect(result!.token).toBe("ghp_legacy_token");
-      expect(result!.refreshToken).toBe("");
-      expect(deletedFiles.some((f) => f.includes("config.json"))).toBe(true);
-    });
+  it("ignores a legacy credentials.enc: not read as a credential, not deleted", () => {
+    fs.mkdirSync(dir, { recursive: true });
+    const legacy = path.join(dir, "credentials.enc");
+    const bytes = Buffer.from("undecryptable-legacy-bytes");
+    fs.writeFileSync(legacy, bytes);
+    expect(loadCredentials(dir)).toBeNull();
+    saveCredentials(credentials, dir);
+    expect(fs.readFileSync(legacy)).toEqual(bytes);
   });
 });

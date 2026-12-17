@@ -5,5 +5,5 @@
   // keep type-checking them. This one only controls what lands in dist/ — without the
   // exclude, `files: ["dist"]` shipped 12 compiled test files to npm.
   "extends": "./tsconfig.json",
-  "exclude": ["node_modules", "dist", "src/**/*.test.ts"]
+  "exclude": ["node_modules", "dist", "src/**/*.test.ts", "src/**/test-helpers.ts"]
 }

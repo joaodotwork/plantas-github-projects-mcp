@@ -1,104 +1,54 @@
-import crypto from "crypto";
-import fs from "fs";
-import os from "os";
-import path from "path";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { StoredCredentials } from "./types.js";
 
-const CONFIG_DIR = path.join(os.homedir(), ".config", "github-projects-mcp");
-const CREDENTIALS_FILE = path.join(CONFIG_DIR, "credentials.enc");
-const LEGACY_CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
-const SALT = "plantas-github-projects-mcp-v2";
-const ALGORITHM = "aes-256-gcm";
-
-function deriveKey(): Buffer {
-  const material = `${os.hostname()}:${os.userInfo().username}`;
-  return crypto.scryptSync(material, SALT, 32);
-}
-
-export function saveCredentials(credentials: StoredCredentials): void {
-  if (!fs.existsSync(CONFIG_DIR)) {
-    fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  }
-
-  const key = deriveKey();
-  const iv = crypto.randomBytes(16);
-  const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
-
-  const plaintext = JSON.stringify(credentials);
-  const encrypted = Buffer.concat([
-    cipher.update(plaintext, "utf-8"),
-    cipher.final(),
-  ]);
-  const authTag = cipher.getAuthTag();
-
-  // Format: iv (16) + authTag (16) + ciphertext
-  const combined = Buffer.concat([iv, authTag, encrypted]);
-  fs.writeFileSync(CREDENTIALS_FILE, combined);
-}
-
-export function loadCredentials(): StoredCredentials | null {
-  if (!fs.existsSync(CREDENTIALS_FILE)) {
-    return migrateLegacyConfig();
-  }
-
-  try {
-    const data = fs.readFileSync(CREDENTIALS_FILE);
-    const key = deriveKey();
-
-    const iv = data.subarray(0, 16);
-    const authTag = data.subarray(16, 32);
-    const encrypted = data.subarray(32);
-
-    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
-    decipher.setAuthTag(authTag);
-
-    const decrypted = Buffer.concat([
-      decipher.update(encrypted),
-      decipher.final(),
-    ]);
-
-    return JSON.parse(decrypted.toString("utf-8")) as StoredCredentials;
-  } catch {
-    return null;
-  }
-}
-
-export function clearCredentials(): void {
-  if (fs.existsSync(CREDENTIALS_FILE)) {
-    fs.unlinkSync(CREDENTIALS_FILE);
-  }
-}
-
 /**
- * Migrate from the old plaintext config.json format.
- * Returns null (no refresh token available in legacy format).
+ * Storage for the opt-in device-flow credential.
+ *
+ * Plain JSON, file mode 0600 inside a 0700 directory. There is deliberately
+ * no encryption: the previous `credentials.enc` used a key derived from
+ * os.hostname(), which changes with the network on macOS, so the file kept
+ * becoming undecryptable. A leftover `credentials.enc` is ignored and left
+ * in place — it is never read, migrated or deleted.
  */
-function migrateLegacyConfig(): StoredCredentials | null {
-  if (!fs.existsSync(LEGACY_CONFIG_FILE)) {
-    return null;
-  }
+export const CREDENTIALS_FILENAME = "credentials.json";
 
+export function defaultConfigDir(): string {
+  return path.join(os.homedir(), ".config", "github-projects-mcp");
+}
+
+export function saveCredentials(
+  credentials: StoredCredentials,
+  dir: string = defaultConfigDir(),
+): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, CREDENTIALS_FILENAME);
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(credentials, null, 2) + "\n", {
+    mode: 0o600,
+  });
+  // writeFileSync's mode only applies on creation and is subject to umask
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, file);
+}
+
+/** Returns null for a missing, unreadable or malformed file. Never throws, never deletes. */
+export function loadCredentials(
+  dir: string = defaultConfigDir(),
+): StoredCredentials | null {
   try {
-    const config = JSON.parse(fs.readFileSync(LEGACY_CONFIG_FILE, "utf-8"));
-    if (!config.token) return null;
-
-    // Legacy tokens are PATs or OAuth tokens without refresh info.
-    // We can't create full credentials, but we store what we have.
-    // The caller should treat missing refreshToken as a PAT-like token.
-    const credentials: StoredCredentials = {
-      token: config.token,
-      refreshToken: "",
-      expiresAt: "",
-      refreshTokenExpiresAt: "",
-      clientId: "",
+    const raw = fs.readFileSync(path.join(dir, CREDENTIALS_FILENAME), "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.token !== "string" || !parsed.token) {
+      return null;
+    }
+    return {
+      token: parsed.token,
+      clientId: typeof parsed.clientId === "string" ? parsed.clientId : "",
+      host: typeof parsed.host === "string" ? parsed.host : "github.com",
+      createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
     };
-
-    // Save encrypted and remove legacy file
-    saveCredentials(credentials);
-    fs.unlinkSync(LEGACY_CONFIG_FILE);
-    console.error("✅ Migrated legacy token to encrypted storage.");
-
-    return credentials;
   } catch {
     return null;
   }
