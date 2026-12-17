@@ -391,7 +391,9 @@ async function getIterationFieldConfig(
 }
 
 /**
- * Capture every item's iteration assignment before a field update.
+ * Capture every item's iteration assignment before a field update, archived
+ * items included: the field update detaches their values too (seen live), and
+ * the default `items` connection leaves them out.
  *
  * Required because `updateProjectV2Field` regenerates the ID of every iteration — even
  * ones resubmitted byte-identically — which detaches all item values. Assignments are
@@ -411,7 +413,7 @@ export async function snapshotIterationAssignments(
       query($projectId: ID!, $cursor: String, $fieldName: String!) {
         node(id: $projectId) {
           ... on ProjectV2 {
-            items(first: 100, after: $cursor) {
+            items(first: 100, after: $cursor, archivedStates: [ARCHIVED, NOT_ARCHIVED]) {
               pageInfo { hasNextPage endCursor }
               nodes {
                 id
@@ -452,7 +454,24 @@ export async function snapshotIterationAssignments(
   }
 }
 
-/** Re-apply a snapshot after the field update, mapping old titles to freshly-minted IDs. */
+const SET_ITERATION_MUTATION = `
+        mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $iterationId: String!) {
+          updateProjectV2ItemFieldValue(input: {
+            projectId: $projectId
+            itemId: $itemId
+            fieldId: $fieldId
+            value: { iterationId: $iterationId }
+          }) { projectV2Item { id } }
+        }
+      `;
+
+/**
+ * Re-apply a snapshot after the field update, mapping old titles to freshly-minted IDs.
+ *
+ * GitHub refuses a field update on an archived item ("The item is archived and
+ * cannot be updated", seen live), so such an item is unarchived, set and
+ * archived again. `rearchived` counts those and is only present when non-zero.
+ */
 export async function restoreIterationAssignments(
   graphqlFn: GraphQLFn,
   projectId: string,
@@ -463,11 +482,23 @@ export async function restoreIterationAssignments(
   restored: number;
   failed: IterationAssignment[];
   byIteration: AssignmentsByIteration;
+  rearchived?: number;
 }> {
   const idByTitle = new Map(freshIterations.map((i) => [i.title, i.id]));
   const failed: IterationAssignment[] = [];
   const byIteration: AssignmentsByIteration = {};
   let restored = 0;
+  let rearchived = 0;
+
+  const itemMutation = (name: string, itemId: string) =>
+    graphqlFn<any>(
+      `
+        mutation($projectId: ID!, $itemId: ID!) {
+          ${name}(input: { projectId: $projectId, itemId: $itemId }) { item { id } }
+        }
+      `,
+      { projectId, itemId },
+    );
 
   for (const entry of snapshot) {
     const iterationId = idByTitle.get(entry.iterationTitle);
@@ -475,20 +506,27 @@ export async function restoreIterationAssignments(
       failed.push(entry);
       continue;
     }
+    const setValue = () =>
+      graphqlFn<any>(SET_ITERATION_MUTATION, {
+        projectId,
+        itemId: entry.itemId,
+        fieldId,
+        iterationId,
+      });
     try {
-      await graphqlFn<any>(
-        `
-        mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $iterationId: String!) {
-          updateProjectV2ItemFieldValue(input: {
-            projectId: $projectId
-            itemId: $itemId
-            fieldId: $fieldId
-            value: { iterationId: $iterationId }
-          }) { projectV2Item { id } }
+      try {
+        await setValue();
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        if (!/archived/i.test(reason)) throw error;
+        await itemMutation("unarchiveProjectV2Item", entry.itemId);
+        try {
+          await setValue();
+        } finally {
+          await itemMutation("archiveProjectV2Item", entry.itemId);
         }
-      `,
-        { projectId, itemId: entry.itemId, fieldId, iterationId },
-      );
+        rearchived++;
+      }
       restored++;
       byIteration[entry.iterationTitle] =
         (byIteration[entry.iterationTitle] ?? 0) + 1;
@@ -497,7 +535,7 @@ export async function restoreIterationAssignments(
     }
   }
 
-  return { restored, failed, byIteration };
+  return { restored, failed, byIteration, ...(rearchived > 0 ? { rearchived } : {}) };
 }
 
 export async function addIteration(

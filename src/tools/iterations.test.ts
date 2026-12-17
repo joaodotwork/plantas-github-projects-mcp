@@ -796,6 +796,89 @@ describe("addIteration", () => {
     expect(variables.iterationId).toBe("REGENERATED");
   });
 
+  // Found in the live run: an archived item holding an iteration lost it for
+  // good, because the snapshot left archived items out and GitHub rejects a
+  // field update on an archived item.
+  it("snapshots archived items and restores them by unarchiving for one write", async () => {
+    const field = {
+      updateProjectV2Field: {
+        projectV2Field: {
+          id: "field-abc",
+          name: "Sprint",
+          configuration: {
+            iterations: [
+              { id: "REGENERATED", title: "Sprint 1", startDate: "2026-01-01", duration: 7 },
+              { id: "iter-new", title: "Sprint 2", startDate: "2026-01-08", duration: 7 },
+            ],
+            completedIterations: [],
+          },
+        },
+      },
+    };
+    const gql = vi.fn()
+      .mockResolvedValueOnce({
+        node: {
+          fields: {
+            nodes: [
+              {
+                id: "field-abc",
+                name: "Sprint",
+                configuration: {
+                  duration: 7,
+                  startDay: 1,
+                  iterations: [{ id: "iter-1", title: "Sprint 1", startDate: "2026-01-01", duration: 7 }],
+                  completedIterations: [],
+                },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        node: {
+          items: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              {
+                id: "item-archived",
+                content: { __typename: "Issue", number: 7 },
+                fieldValueByName: { title: "Sprint 1" },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce(field)
+      .mockRejectedValueOnce(new Error("The item is archived and cannot be updated"))
+      .mockResolvedValueOnce({ unarchiveProjectV2Item: { item: { id: "item-archived" } } })
+      .mockResolvedValueOnce({ updateProjectV2ItemFieldValue: { projectV2Item: { id: "item-archived" } } })
+      .mockResolvedValueOnce({ archiveProjectV2Item: { item: { id: "item-archived" } } });
+
+    const result: any = await addIteration(gql as unknown as GraphQLFn, {
+      projectId: "proj-xyz",
+      fieldId: "field-abc",
+      title: "Sprint 2",
+      startDate: "2026-01-08",
+      duration: 7,
+    });
+
+    expect(captureCall(gql, 1).query).toContain("archivedStates: [ARCHIVED, NOT_ARCHIVED]");
+    expect(result.assignmentsRestored).toEqual({
+      restored: 1,
+      failed: [],
+      byIteration: { "Sprint 1": 1 },
+      rearchived: 1,
+    });
+    const names = [3, 4, 5, 6].map((i) => /(\w+)\(input:/.exec(captureCall(gql, i).query)![1]);
+    expect(names).toEqual([
+      "updateProjectV2ItemFieldValue",
+      "unarchiveProjectV2Item",
+      "updateProjectV2ItemFieldValue",
+      "archiveProjectV2Item",
+    ]);
+    expect(captureCall(gql, 6).variables).toEqual({ projectId: "proj-xyz", itemId: "item-archived" });
+  });
+
   it("reports assignments it could not restore instead of failing silently", async () => {
     const active = [
       { id: "iter-1", title: "Sprint 1", startDate: "2026-01-01", duration: 7 },
