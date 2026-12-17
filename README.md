@@ -1,115 +1,109 @@
 # GitHub Projects MCP Server
 
-A Model Context Protocol (MCP) server for automating GitHub Projects v2 workflows - create projects, milestones, issues, and iterations programmatically.
+A Model Context Protocol (MCP) server for GitHub Projects v2: read boards and their field values, manage items, fields, views, iterations and project settings, and create and edit the issues that sit on them.
 
-**Works with:** Claude Desktop (desktop app) and Claude Code (VS Code extension)
+It runs over stdio and works with any MCP client (Claude Code, Claude Desktop, Gemini CLI, ...). Version 2.0.0 exposes 68 tools; see the [tool reference](#tool-reference). Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
-- ✅ **Create Projects**: Set up new GitHub Projects v2 boards
-- ✅ **Create Milestones**: Organize work into milestones
-- ✅ **Create Issues**: Bulk create issues with milestones and labels
-- ✅ **Add to Projects**: Automatically add issues to project boards
-- ✅ **Iteration Fields**: Create weekly/sprint iteration fields
-- ✅ **Add/Update Iterations**: Add new iterations to existing fields or update existing ones
-- ✅ **Safe Iteration Changes**: `dryRun` previews, disk-backed assignment snapshots, and per-iteration restore reporting
-- ✅ **Assign Iterations**: Distribute issues across sprints
-- ✅ **Sub-issue Management**: Add, remove, and reprioritize sub-issues
-- ✅ **Update Status**: Change project item status with human-readable values
-- ✅ **Project Status Updates**: Add and retrieve project-level status updates (On Track, At Risk, etc.)
-- ✅ **Update Project**: Modify project settings like title, description, and visibility
-- ✅ **Get Info**: Retrieve repository and project metadata
+- ✅ **Authentication through the GitHub CLI**: no token to configure, no restart after logging in again
+- ✅ **Read**: list projects, items with their field values, fields, views, sub-issues, issue types
+- ✅ **Items**: add issues and pull requests, set and clear any field by name, archive, delete, reorder, draft issues
+- ✅ **Fields**: create, rename and delete custom fields, edit select options without losing item values
+- ✅ **Iterations**: create iteration fields, add and update iterations with assignments preserved
+- ✅ **Project administration**: close, reopen, copy, delete, templates, repository and team links, views, collaborators, status updates
+- ✅ **Issues**: create with labels, type, parent and board placement in one call; update, close, label, assign, set type and milestone, sub-issues, blocked-by
+- ✅ **Safety**: `dryRun` previews, `confirm` on destructive tools, disk-backed snapshots before changes that can detach item values
 
-## Installation
+## Quick start
 
-### Prerequisites
+Requirements: Node.js 22 or later, and the [GitHub CLI](https://cli.github.com) (`gh`).
 
-- Node.js 22+
-- **Recommended:** the [GitHub CLI](https://cli.github.com), logged in with the `project` scope (`gh auth login -s project,read:org`)
-- **Or:** a GitHub token with `repo` and `project` scopes in an environment variable
-
-### Quick Start (Recommended)
-
-Use `npx` to run the server directly without installation:
-
-```bash
-npx -y @joaodotwork/plantas-github-projects-mcp
-```
-
-### Install as global npm package
-
-```bash
-npm install -g @joaodotwork/plantas-github-projects-mcp
-```
-
-### Build from source (Development)
-
-```bash
-git clone https://github.com/joaodotwork/plantas-github-projects-mcp.git
-cd plants-github-projects-mcp
-pnpm install
-pnpm run build
-```
-
-## Configuration
-
-### Authentication
-
-The server looks for a credential in this order and uses the first one GitHub accepts:
-
-1. Environment variables: `GITHUB_PROJECTS_MCP_TOKEN`, then `GITHUB_TOKEN`, then `GH_TOKEN`
-2. The GitHub CLI: `gh auth token` (honours `GH_HOST`)
-3. OAuth device flow, only when `GITHUB_CLIENT_ID` is set (legacy, opt-in)
-
-#### Option A: GitHub CLI (recommended, no configuration)
+**1. Log in with the GitHub CLI, including the `project` scope**
 
 ```bash
 gh auth login -s project,read:org
-# already logged in but missing the scope:
+
+# already logged in, but without the project scope:
 gh auth refresh -s project,read:org
 ```
 
-Nothing else to set. The server asks `gh` for its token when it needs one, keeps it in memory only, and re-reads it if GitHub answers 401, so a later `gh auth login` / `gh auth refresh` is picked up without restarting the server. `gh` is looked up on `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin`.
+**2. Add the server to your MCP client, with no `env` block**
 
-#### Option B: Token in an environment variable
-
-```bash
-export GITHUB_TOKEN=ghp_your_token_here   # needs repo + project scopes
-```
-
-Use `GITHUB_PROJECTS_MCP_TOKEN` to give this server a different token from the rest of your environment.
-
-#### Option C: OAuth device flow (legacy)
+Claude Code:
 
 ```bash
-export GITHUB_CLIENT_ID=your_oauth_app_client_id
-```
-
-Used only when no environment token and no `gh` login works. A tool call returns the verification URL, the code and its expiry immediately; authorize in the browser and call the tool again. The token is stored as plain JSON at `~/.config/github-projects-mcp/credentials.json` (file mode `0600`). An older `credentials.enc` is ignored.
-
-#### Checking and fixing authentication
-
-Authentication happens on the first tool call, so the server always starts and lists its tools. The `auth_status` tool reports the credential source, login, scopes and host (never the token). When no source works, the tool call returns one error listing each source tried, why it failed and the command that fixes it. Failures are not cached: run the fix and call the tool again.
-
-### Configure Claude
-
-**For Claude Code (CLI):**
-```bash
-# With the GitHub CLI login (no token to configure)
 claude mcp add github-projects -- npx -y @joaodotwork/plantas-github-projects-mcp
-
-# With a token
-claude mcp add github-projects --env GITHUB_TOKEN=ghp_your_token_here -- npx -y @joaodotwork/plantas-github-projects-mcp
 ```
 
-**For Gemini CLI:**
+Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS), or any client that takes a JSON server definition:
+
+```json
+{
+  "mcpServers": {
+    "github-projects": {
+      "command": "npx",
+      "args": ["-y", "@joaodotwork/plantas-github-projects-mcp"]
+    }
+  }
+}
+```
+
+Gemini CLI:
+
 ```bash
-gemini mcp add github-projects npx -e GITHUB_TOKEN=ghp_your_token_here -- -y @joaodotwork/plantas-github-projects-mcp
+gemini mcp add github-projects npx -- -y @joaodotwork/plantas-github-projects-mcp
 ```
 
-**For Claude Desktop:** Add to `~/Library/Application Support/Claude/claude_desktop_config.json`
+**3. Check it**
 
-See [INSTALL.md](INSTALL.md) for detailed platform-specific instructions.
+Reload the client so it starts the server (a client only reads its MCP configuration at startup), then call the `auth_status` tool. It should report `"source": "gh"`, your login, and a `scopes` list that contains `project`.
+
+[INSTALL.md](INSTALL.md) has per-client detail and the steps for upgrading from 1.x.
+
+## Authentication
+
+### How a credential is resolved
+
+Nothing is resolved at startup: the server always starts and lists its tools. On a tool call it looks for a credential in this order and uses the first one that GitHub accepts and that has the `project` scope:
+
+1. `GITHUB_PROJECTS_MCP_TOKEN`
+2. `GITHUB_TOKEN`
+3. `GH_TOKEN`
+4. The GitHub CLI: the output of `gh auth token`
+5. The OAuth device flow, only when `GITHUB_CLIENT_ID` is set
+
+Each candidate is validated with a `viewer { login }` query, and its scopes are read from the `X-OAuth-Scopes` response header. What happens next depends on the answer:
+
+- **Accepted, with the `project` scope**: the credential is used and kept in memory for later calls.
+- **Rejected (401), refused (403, SSO, rate limit) or missing the `project` scope**: the server moves on to the next source. An environment token that has expired therefore does not block a working `gh` login.
+- **GitHub unreachable (network error, timeout, 5xx)**: resolution stops with a network error. The credential is not treated as bad.
+- **Token that reports no scopes** (fine-grained personal access tokens, GitHub App tokens): accepted without a scope check. Whether it can reach a given project then depends on the permissions it was created with.
+- **Token with `read:project` but not `project`**: accepted with a warning in `auth_status`. Read tools work; tools that modify projects fail.
+
+Only a validated credential is cached, and only in memory. A failure is never cached: every call that finds no working credential walks the whole list again. Fixing the login outside the server takes effect on the next tool call, without restarting the server or the client.
+
+If GitHub answers 401 to a later API call (for example because the token was revoked), the server drops the cached credential, resolves again from the top of the list, and retries the call once.
+
+### GitHub CLI (recommended)
+
+- The server runs `gh auth token` (with `--hostname $GH_HOST` when `GH_HOST` is set) and reads the token from its output. The token is held in memory only: it is never written to disk and never logged.
+- `gh` is looked up on `PATH`, then at `/opt/homebrew/bin/gh` and `/usr/local/bin/gh`, because clients launched from the Dock or a launcher often have a `PATH` without Homebrew. If `gh` is installed somewhere else and is not on the `PATH` the client gives the server, use an environment token instead.
+- `gh` is given 5 seconds to answer.
+- `GH_TOKEN`, `GITHUB_TOKEN` and the enterprise token variables are removed from the environment of the `gh` child process, so this step always returns the login `gh` has stored, not an echo of the environment.
+- The server checks for the `project` scope. `read:org` is requested alongside it for organization-owned projects and teams.
+
+### Other ways to authenticate
+
+#### Token in an environment variable
+
+Set one of the three variables in the server's environment:
+
+```bash
+claude mcp add github-projects \
+  --env GITHUB_PROJECTS_MCP_TOKEN=ghp_your_token_here \
+  -- npx -y @joaodotwork/plantas-github-projects-mcp
+```
 
 ```json
 {
@@ -117,329 +111,330 @@ See [INSTALL.md](INSTALL.md) for detailed platform-specific instructions.
     "github-projects": {
       "command": "npx",
       "args": ["-y", "@joaodotwork/plantas-github-projects-mcp"],
-      "env": {
-        "GITHUB_TOKEN": "ghp_your_token_here"
-      }
+      "env": { "GITHUB_PROJECTS_MCP_TOKEN": "ghp_your_token_here" }
     }
   }
 }
 ```
 
-### 3. Restart
+- A classic personal access token needs the `project` scope. Add `repo` for the tools that create or edit issues, labels and milestones, and `read:org` for organization projects.
+- `GITHUB_PROJECTS_MCP_TOKEN` is read first, so it can give this server a different token from the `GITHUB_TOKEN` or `GH_TOKEN` the rest of your environment uses.
+- A token in the client's configuration is fixed until you edit that configuration. When it expires or is revoked, the server falls through to `gh` if `gh` is logged in; otherwise replace the token and reload the client.
 
-**Claude Desktop:** Completely quit and reopen the app
+#### OAuth device flow (opt-in)
 
-**Claude Code:** Reload VS Code window (Cmd+Shift+P → "Developer: Reload Window")
+The device flow is used only when `GITHUB_CLIENT_ID` is set and no environment token or `gh` login works. It needs a GitHub OAuth App with "Enable Device Flow" switched on; `GITHUB_CLIENT_ID` is that app's client ID.
 
-## Available Tools
+- The first tool call returns a verification URL, a code and the time the code expires. Authorize in the browser, then call the tool again. The call does not wait for you: polling happens in the background, and a code that has expired is replaced by a new one on the next call.
+- The requested scopes are `read:project`, `project` and `repo`.
+- The token is stored as plain JSON in `~/.config/github-projects-mcp/credentials.json`, file mode `0600` in a `0700` directory. It is not encrypted.
+- OAuth App tokens do not expire and have no refresh token. If the stored token is revoked, the next call starts a new device flow.
+- The device flow is supported for github.com only, not for a `GH_HOST` that points elsewhere.
+- `GITHUB_CLIENT_SECRET` is not read. The `credentials.enc` and `config.json` files written by 1.x are ignored: never read, migrated or deleted.
 
-### `create_project`
+#### GitHub Enterprise Server
 
-Create a new GitHub Projects v2 board.
+Set `GH_HOST` to the hostname (for example `GH_HOST=github.example.com`). The server then uses `https://<host>/api/graphql` and `https://<host>/api/v3`, asks `gh` for that host's token, and validates environment tokens against that host.
 
-**Parameters:**
-- `owner` (string, required): GitHub username or organization
-- `title` (string, required): Project title
-- `description` (string, optional): Project description
+## Troubleshooting
 
-**Example:**
-```typescript
-{
-  "owner": "joaodotwork",
-  "title": "v1.0 Production Release",
-  "description": "Sprint to ship v1.0"
-}
-```
+### Start with `auth_status`
 
-**Returns:**
+`auth_status` takes no arguments, re-checks the credential on every call, and never returns the token. When authentication works it returns:
+
 ```json
 {
-  "id": "PVT_kwHOAwJiCM4BNC20",
-  "number": 7,
-  "title": "v1.0 Production Release",
-  "url": "https://github.com/users/joaodotwork/projects/7"
+  "authenticated": true,
+  "source": "gh",
+  "login": "octocat",
+  "scopes": ["gist", "project", "read:org", "repo"],
+  "host": "github.com",
+  "warnings": []
 }
 ```
 
----
+`source` is the name of the environment variable that supplied the token, `gh`, or `device-flow`. `scopes` is `null` for tokens that do not report scopes.
 
-### `create_milestone`
+### When no credential works
 
-Create a milestone in a repository.
+`auth_status`, and any other tool, returns one error that lists every source in the order it was tried, why each failed, and the command that fixes it:
 
-**Parameters:**
-- `owner` (string, required): Repository owner
-- `repo` (string, required): Repository name
-- `title` (string, required): Milestone title
-- `description` (string, optional): Milestone description
-- `dueOn` (string, optional): Due date in ISO 8601 format
+```text
+GitHub authentication failed for github.com. Sources tried, in order:
+1. GITHUB_PROJECTS_MCP_TOKEN: not set
+2. GITHUB_TOKEN: not set
+3. GH_TOKEN: not set
+4. gh CLI (`gh auth token`): not logged in to github.com (<first line of gh's own error>)
+5. Device flow (GITHUB_CLIENT_ID): disabled (GITHUB_CLIENT_ID not set)
 
-**Example:**
-```typescript
-{
-  "owner": "joaodotwork",
-  "repo": "dpds-arkiv",
-  "title": "Epic 1: GitHub Metadata Workflow",
-  "description": "Automate GitHub Projects sync (1 issue)"
-}
+Fix: run `gh auth login -s project,read:org` in a terminal, then call the tool again.
+Nothing is cached: credentials are re-read on the next call.
 ```
 
-**Returns:**
-```json
-{
-  "id": "MI_kwDOPxqaGM4A3o8i",
-  "number": 4,
-  "title": "Epic 1: GitHub Metadata Workflow",
-  "url": "https://github.com/joaodotwork/dpds-arkiv/milestone/4"
-}
-```
+The reason on each line tells the cases apart:
 
----
+| Line says | Meaning | Fix |
+|---|---|---|
+| `not set` | The variable is empty or absent | Nothing to do, unless you meant to set it |
+| `same token as <VARIABLE>` | Two variables hold the same token; it is tried once | Nothing to do |
+| `token rejected by GitHub (401 Bad credentials: wrong, revoked or expired)` | The token is no longer valid | Replace it, or remove it and rely on `gh` |
+| `token is valid (login ...) but lacks the project scope (scopes: ...)` | Right account, missing scope | `gh auth refresh -s project,read:org`, or a new token with `project` |
+| `GitHub refused the token (HTTP 403: ...)` | SSO authorization, rate limit or similar | Clear the cause named in the message; if you cannot, `gh auth login -s project,read:org` |
+| `not logged in to <host> (...)` | `gh` has no login for that host | `gh auth login -s project,read:org` |
+| `GitHub CLI not installed (gh not found on PATH, ...)` | `gh` is not where the server looks | Install it, or use an environment token |
+| `` `gh auth token` did not answer within 5 s `` | `gh` hung | Check that `gh auth token` works in a terminal |
+| `disabled (GITHUB_CLIENT_ID not set)` | The device flow is off, which is the default | Nothing to do |
 
-### `set_issue_milestone`
+After a fix, call the tool again. There is nothing to restart.
 
-Set or change the milestone on an **existing** issue or pull request. `create_issue` can attach a milestone at creation time; this handles everything after that, including removing one.
+### Other messages
 
-**Parameters:**
-- `owner` (string, required): Repository owner
-- `repo` (string, required): Repository name
-- `issueNumber` (number, required): Issue **or pull request** number
-- `milestoneNumber` (number or null, required): Milestone number to assign, or `null` to clear the current milestone
+- **`Network error: could not reach github.com to validate the credential from ...`**: GitHub could not be reached. The credential was not rejected; check the connection and call again.
+- **`GitHub device-flow authorization still pending: ...`**: the device flow is waiting for the browser step. Open the URL, enter the code, and call the tool again.
+- **`GitHub rejected the credential (401) again after re-reading it.`**: the API refused a credential that had just passed validation. Run `gh auth status` and call `auth_status`.
+- **A read tool works but a write fails with a permission error**: check `warnings` in `auth_status` (a `read:project` token), and that your account has write access to the project.
+- **The tools do not appear in the client**: the server did not start. Check that `npx` and Node.js 22+ are on the client's `PATH`, that the configuration is valid JSON, and the client's MCP log (Claude Desktop: `~/Library/Logs/Claude/mcp*.log`). The server logs each tool call (name, arguments and a preview of the result) to stderr; tokens are never logged.
+- **`Issue not found in project`** and similar: the issue or pull request is not on that board yet. Add it with `add_item_to_project`.
 
-**Example:**
-```typescript
-{
-  "owner": "joaodotwork",
-  "repo": "dpds-arkiv",
-  "issueNumber": 80,
-  "milestoneNumber": 4
-}
-```
+## Conventions
 
-**Returns:**
-```json
-{
-  "type": "Issue",
-  "number": 80,
-  "url": "https://github.com/joaodotwork/dpds-arkiv/issues/80",
-  "milestone": { "number": 4, "title": "Epic 1: GitHub Metadata Workflow" }
-}
-```
+These apply across the tool reference below. The tools that existed before 2.0.0 keep their original inputs, so some of them accept only one of the forms described here; the reference shows which.
 
----
+### Addressing a project
 
-### `create_issue`
+- `projectId`: the project node ID (`PVT_...`), or
+- `owner` + `projectNumber`: the login of the user or organization that owns the project, and the number from the project URL (`.../projects/7`).
 
-Create an issue with optional milestone, labels, and assignees.
+`list_projects` returns both for every project. Tools marked "project" in the reference accept either form. Tools marked "`projectId`" need the node ID.
 
-**Parameters:**
-- `owner` (string, required): Repository owner
-- `repo` (string, required): Repository name
-- `title` (string, required): Issue title
-- `body` (string, required): Issue body (markdown)
-- `milestoneNumber` (number, optional): Milestone number
-- `labelIds` (string[], optional): Array of label IDs
-- `assignees` (string[], optional): Array of usernames
+### Addressing a project item
 
-**Example:**
-```typescript
-{
-  "owner": "joaodotwork",
-  "repo": "dpds-arkiv",
-  "title": "Implement GitHub Projects Sync Workflow",
-  "body": "**Epic:** GitHub Metadata Workflow\n...",
-  "milestoneNumber": 4,
-  "labelIds": ["LA_kwDOPxqaGM8AAAACVcj5iQ"],
-  "assignees": ["joaodotwork"]
-}
-```
+- `itemId`: the project item node ID (`PVTI_...`); the project is read from the item, or
+- `issue` together with the project: the issue or pull request as `owner/repo#123` or its URL, plus `projectId` or `owner` + `projectNumber`. `owner` may be left out when the project number is unambiguous.
 
-**Returns:**
-```json
-{
-  "id": "I_kwDOPxqaGM6RkGzw",
-  "number": 80,
-  "title": "Implement GitHub Projects Sync Workflow",
-  "url": "https://github.com/joaodotwork/dpds-arkiv/issues/80"
-}
-```
+Tools marked "item" in the reference accept either form. Draft issues have no issue reference, so they are addressed by `itemId` (or by their `DI_...` content ID where noted).
 
----
+### Addressing an issue or pull request
 
-### `add_issue_to_project`
+- `issue`: `owner/repo#123` or the issue or pull request URL (any host, so GitHub Enterprise URLs work), or
+- `owner` + `repo` + `issueNumber`.
 
-Add an issue to a Projects v2 board.
+Tools marked "issue" in the reference accept either form, and accept pull requests unless the description says "issues only". Inputs that name a second issue (`parentIssue`, `blockedBy`, `duplicateOf`) also accept a bare number, meaning an issue in the same repository.
 
-**Parameters:**
-- `projectId` (string, required): Project node ID
-- `issueId` (string, required): Issue node ID
+### Names instead of IDs
 
-**Example:**
-```typescript
-{
-  "projectId": "PVT_kwHOAwJiCM4BNC20",
-  "issueId": "I_kwDOPxqaGM6RkGzw"
-}
-```
+The tools added in 2.0.0 take names: field names, option names, iteration titles, label names, issue type names, user logins, `org/team-slug`. Names match case-insensitively. An unknown name fails before anything is written, with the list of valid choices.
 
-**Returns:**
-```json
-{
-  "id": "PVTI_lAHOAwJiCM4BNC20zgXYZ..."
-}
-```
+### `dryRun`
 
----
+`dryRun: true` resolves every name and ID, reports what the call would do, and changes nothing. It is supported by:
 
-### `create_iteration_field`
+- every tool in the Items group, where it returns the IDs and the mutation that would be sent;
+- `update_project_field`, where it returns the options that would be kept, added, renamed, updated and removed, the order before and after, and how many items hold each option;
+- `add_iteration` and `update_iteration`, where it returns the iterations before and after and the assignments that would be snapshotted and restored. See [Iterations](#iterations).
 
-Create an iteration field with weekly sprints. The field and its iterations are created in a single mutation, so a failure leaves nothing behind to clean up.
+### `confirm`
 
-If a field of that name already exists but is **empty** — typically stranded by a failed create on an older version — it is adopted and configured, and the result carries `"adopted": true`. If it already holds iterations, the call is refused rather than reconfigured: replacing an iteration configuration regenerates every iteration ID and would detach all item assignments. Use `add_iteration` or `update_iteration` on a populated field.
+Tools that delete something do nothing unless `confirm: true` is passed. Without it, the call returns a description of what would be deleted and a hint, so the first call doubles as a preview. This applies to `delete_item`, `delete_project_field`, `delete_project_view`, `delete_project_status_update`, `delete_project_workflow` and `delete_project`.
 
-**Parameters:**
-- `projectId` (string, required): Project node ID
-- `fieldName` (string, required): Field name (e.g., "Sprint")
-- `duration` (number, required): Duration in days (typically 7)
-- `startDate` (string, required): Start date (YYYY-MM-DD)
-- `iterations` (array, required): Array of iteration definitions
+- `delete_project` also needs `confirmTitle`, set to the project's exact title.
+- `update_project_field` needs `confirmRemoval: true` to remove a select option that items currently hold.
 
-**Example:**
-```typescript
-{
-  "projectId": "PVT_kwHOAwJiCM4BNC20",
-  "fieldName": "Sprint",
-  "duration": 7,
-  "startDate": "2026-01-20",
-  "iterations": [
-    { "title": "Week 1", "startDate": "2026-01-20", "duration": 7 },
-    { "title": "Week 2", "startDate": "2026-01-27", "duration": 7 },
-    { "title": "Week 3", "startDate": "2026-02-03", "duration": 7 }
-  ]
-}
-```
+### Pagination
 
-**Returns:**
-```json
-{
-  "id": "PVTIF_lAHOAwJiCM4BNC20zg8J544",
-  "name": "Sprint",
-  "configuration": {
-    "iterations": [
-      {
-        "id": "bab3ba50",
-        "title": "Week 1",
-        "startDate": "2026-01-20",
-        "duration": 7
-      },
-      ...
-    ]
-  }
-}
-```
+The list tools that page (`list_projects`, `list_project_items`, `list_sub_issues`) share these inputs:
 
----
+| Input | Meaning |
+|---|---|
+| `limit` | Page size, 1 to 100 |
+| `after` | Cursor to continue from: the `endCursor` of the previous call |
+| `all` | Follow the cursor and return everything, up to `maxItems` |
+| `maxItems` | Cap for `all: true` (default 500) |
 
-### `assign_issue_to_iteration`
+A result carries `endCursor` and `hasNextPage`. When `all: true` stops at `maxItems`, the result has `truncated: true` and an `endCursor` to continue from. `list_project_fields` and `list_project_views` return everything in one call.
 
-Assign an issue **or pull request** to a specific iteration. The item must already be on the board.
+### Snapshots
 
-Identify the item either by number or by project item ID:
+Two kinds of change can detach values from items, so the server writes a snapshot to disk before making them and returns its path as `snapshotPath`:
 
-**Parameters:**
-- `fieldId` (string, required): Iteration field ID
-- `iterationId` (string, required): Iteration ID
-- `owner` (string): Repository owner — required unless both `itemId` and `projectId` are given
-- `repo` (string): Repository name — required when looking up by number
-- `projectNumber` (number): Project number — required unless `projectId` is given
-- `issueNumber` (number): Issue **or PR** number — required unless `itemId` is given
-- `itemId` (string): Project item ID (`PVTI_...`) — skips the number lookup
-- `projectId` (string): Project node ID (`PVT_...`) — skips the project lookup
+| Change | Snapshot directory | Replay with |
+|---|---|---|
+| `add_iteration`, `update_iteration` | `~/.config/github-projects-mcp/iteration-snapshots/` | `restore_iteration_snapshot` |
+| `update_project_field` when options change | `~/.config/github-projects-mcp/field-snapshots/` | `restore_field_snapshot` |
 
-**Example — by number (works for issues and PRs alike):**
-```typescript
-{
-  "owner": "joaodotwork",
-  "repo": "dpds-arkiv",
-  "projectNumber": 7,
-  "issueNumber": 80,
-  "fieldId": "PVTIF_lAHOAwJiCM4BNC20zg8J544",
-  "iterationId": "bab3ba50"
-}
-```
+In both cases the call fails before mutating anything if the snapshot cannot be written, the values are checked or re-applied after the mutation, and the restore tools are idempotent. Snapshot files are not deleted by the server.
 
-**Example — by item ID (same escape hatch `update_item_status` offers):**
-```typescript
-{
-  "projectId": "PVT_kwHOAwJiCM4BUd_L",
-  "itemId": "PVTI_lAHOAwJiCM4BNC20zgYd5tc",
-  "fieldId": "PVTIF_lAHOAwJiCM4BNC20zg8J544",
-  "iterationId": "bab3ba50"
-}
-```
+## Tool reference
 
----
+68 tools, grouped by area. The source file for each group is given in its heading. Inputs marked with `*` are required; "project", "item" and "issue" refer to the forms in [Conventions](#conventions).
 
-### `add_iteration`
+### Authentication (`src/tools/auth.ts`)
 
-Add a new iteration to an existing iteration field.
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `auth_status` | Shows the credential source, login, scopes, host and warnings. Re-checks on every call; never returns the token. Works without a credential, so it can diagnose a broken login. | none |
 
-> **Assignments are preserved automatically.** GitHub has no per-iteration mutation — the whole configuration must be replaced, and that regenerates every iteration ID, detaching all item assignments. Both `add_iteration` and `update_iteration` snapshot every item→iteration value first and re-apply it by iteration title afterwards. The result includes `assignmentsRestored: { restored, failed, byIteration }` so a partial restore is visible rather than silent, and `byIteration` answers *restored to where* without a separate read of the board.
+### Reading (`src/tools/read.ts`)
 
-> **The snapshot is written to disk before the mutation.** Path is returned as `snapshotPath`, under `~/.config/github-projects-mcp/iteration-snapshots/`. The restore is one mutation per assigned item, so on a large board the window between "assignments detached" and "assignments restored" is minutes long; if the process dies inside it, the values are not recoverable from the API. Replay the file with [`restore_iteration_snapshot`](#restore_iteration_snapshot). If the snapshot cannot be written, the call fails **before** mutating anything.
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `list_projects` | Lists the projects of a user or organization, or of the authenticated user: number, title, id, url, closed, public, description, item count. | `owner`, `query`, `includeClosed`, pagination |
+| `list_project_items` | Lists the items on a board with their field values as a plain object keyed by field name. Filters on the server with the project filter syntax. | project, `query`, `status`, `iteration`, `iterationId`, `archived` (`exclude`, `include`, `only`), `orderDirection`, `includeBody`, pagination |
+| `get_project_item` | Returns one item with all its field values and its body. | item, `includeBody` |
+| `list_project_fields` | Lists every field with id, name and data type; select fields with their options, iteration fields with their iterations. | project |
+| `list_project_views` | Lists the views: id, name, number, layout, filter, visible fields, grouping and sorting. | project |
+| `list_sub_issues` | Lists the sub-issues of an issue with state, assignees, type and progress, plus the issue's own parent. | issue (issues only), pagination |
+| `list_issue_types` | Lists the issue types available to a repository, or to an organization when `repo` is omitted. | `owner`*, `repo` |
 
-> **Iteration titles must be unique.** Restore is keyed by title — the only identifier that survives the mutation — so a duplicate would silently reassign items to the wrong iteration. A call that would leave two iterations sharing a title is refused, naming the offender.
+### Projects (`src/tools/projects.ts`)
 
-**Parameters:**
-- `projectId` (string, required): Project node ID
-- `fieldId` (string, required): Iteration field ID
-- `title` (string, required): Iteration title (e.g., "Sprint 5")
-- `startDate` (string, required): Start date (YYYY-MM-DD)
-- `duration` (number, required): Duration in days (typically 7 or 14)
-- `dryRun` (boolean, optional): Report what the call would do and mutate nothing
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `create_project` | Creates a project. Returns its ID, number and URL. | `owner`*, `title`*, `description` |
+| `get_project_info` | Returns the project ID, field IDs and iteration IDs. `list_project_fields` returns the same information with select options, and pages past the first 100 fields. | `owner`*, `projectNumber`* |
+| `update_project_settings` | Changes the title, short description, README or visibility. | `projectId`*, `title`, `shortDescription`, `readme`, `public` |
+| `add_issue_to_project` | Adds an issue to a board by node ID. `add_item_to_project` does the same by reference and for pull requests. | `projectId`*, `issueId`* |
+| `create_project_status_update` | Posts a status update on the project. | `projectId`*, `status`* (`INACTIVE`, `ON_TRACK`, `AT_RISK`, `OFF_TRACK`, `COMPLETE`), `body`, `startDate`, `targetDate` |
+| `get_project_status_updates` | Returns the most recent status updates. | `projectId`*, `limit` |
 
-**Example:**
-```typescript
-{
-  "projectId": "PVT_kwHOAwJiCM4BNC20",
-  "fieldId": "PVTIF_lAHOAwJiCM4BNC20zg8J544",
-  "title": "Phase 4: Production hardening",
-  "startDate": "2026-02-10",
-  "duration": 14
-}
-```
+### Project administration (`src/tools/project-admin.ts`)
 
----
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `close_project` | Closes a project. It keeps its items, fields and views. | project |
+| `reopen_project` | Reopens a closed project. | project |
+| `delete_project` | Permanently deletes a project. Issues and pull requests stay; draft issues are lost. | project, `confirm`, `confirmTitle` |
+| `copy_project` | Copies a project's structure (fields, views, workflows) into a new project, optionally with its draft issues. Issues and pull requests are not copied. | project, `title`*, `targetOwner`, `includeDraftIssues` |
+| `mark_project_as_template` | Marks an organization-owned project as a template. | project |
+| `unmark_project_as_template` | Stops an organization-owned project from being a template. | project |
+| `link_project_to_repository` | Links a project to a repository, so it appears on the repository's Projects tab. | project, `repository`* (`owner/repo`) |
+| `unlink_project_from_repository` | Removes that link. Items stay on the project. | project, `repository`* |
+| `link_project_to_team` | Links a project to an organization team. | project, `team`* (`org/team-slug`) |
+| `unlink_project_from_team` | Removes that link. | project, `team`* |
+| `create_project_view` | Creates a view with a name, a layout and optionally a filter and visible fields. | project, `name`*, `layout` (`TABLE`, `BOARD`, `ROADMAP`), `filter`, `visibleFields` |
+| `update_project_view` | Changes a view's name, layout, filter or visible fields. `filter: ""` clears the filter. | `viewId`, or project + `viewNumber`; `name`, `layout`, `filter`, `visibleFields` |
+| `delete_project_view` | Deletes a view. Items are not affected. | `viewId`, or project + `viewNumber`; `confirm` |
+| `update_project_status_update` | Edits an existing status update. | `statusUpdateId`*, `status`, `body`, `startDate`, `targetDate` |
+| `delete_project_status_update` | Deletes a status update. | `statusUpdateId`*, `confirm` |
+| `update_project_collaborators` | Grants, changes or removes direct access for users and teams. Collaborators not listed are left as they are. | project, `collaborators`*: array of `{ user or team, role }`, role one of `NONE`, `READER`, `WRITER`, `ADMIN` (`NONE` removes access) |
+| `list_project_workflows` | Lists the built-in automation workflows with their IDs and whether each is enabled. | project |
+| `delete_project_workflow` | Deletes a workflow. It cannot be recreated through the API. | `workflowId`* (`PWF_...`), `confirm` |
 
-### `update_iteration`
+### Fields (`src/tools/fields.ts`)
 
-Update an existing iteration's title, start date, or duration. Item assignments are preserved, the snapshot is written to disk first, and titles must stay unique — see the notes under [`add_iteration`](#add_iteration). Renaming is handled too: items on the renamed iteration are remapped to the new title rather than dropped, and `dryRun` reports the rename it detected so you can confirm the remap engaged.
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `create_project_field` | Creates a custom field of type `TEXT`, `NUMBER`, `DATE`, `SINGLE_SELECT` or `MULTI_SELECT`. Returns the field ID and option IDs. For an iteration field use `create_iteration_field`. | project, `name`*, `dataType`*, `options` (array of `{ name, color, description }`, required for select types) |
+| `update_project_field` | Renames a field, or edits the options of a select field, Status included: add, rename, recolor, re-describe, remove, reorder. Existing options keep their IDs; item values are snapshotted first, checked afterwards and restored if any were lost. | project, `fieldId` or `fieldName`, `name`, `addOptions`, `updateOptions`, `removeOptions`, `optionOrder`, `confirmRemoval`, `dryRun` |
+| `delete_project_field` | Deletes a custom field and every item's value for it. Built-in fields cannot be deleted. | project, `fieldId` or `fieldName`, `confirm` |
+| `restore_field_snapshot` | Re-applies a snapshot written by `update_project_field`, by option name. It overwrites later edits to the recorded items. | `snapshotPath`* |
 
-**Parameters:**
-- `projectId` (string, required): Project node ID
-- `fieldId` (string, required): Iteration field ID
-- `iterationId` (string, required): Iteration ID to update
-- `title` (string, optional): New title
-- `startDate` (string, optional): New start date (YYYY-MM-DD)
-- `duration` (number, optional): New duration in days
-- `dryRun` (boolean, optional): Report what the call would do and mutate nothing
+### Iterations (`src/tools/iterations.ts`)
 
-**Example:**
-```typescript
-{
-  "projectId": "PVT_kwHOAwJiCM4BNC20",
-  "fieldId": "PVTIF_lAHOAwJiCM4BNC20zg8J544",
-  "iterationId": "bab3ba50",
-  "title": "Sprint 3 (extended)",
-  "duration": 14
-}
-```
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `create_iteration_field` | Creates an iteration field with its iterations in one mutation. | `projectId`*, `fieldName`*, `duration`*, `startDate`*, `iterations`* (array of `{ title, startDate, duration }`) |
+| `add_iteration` | Adds an iteration to an existing field, preserving item assignments. | `projectId`*, `fieldId`*, `title`*, `startDate`*, `duration`*, `dryRun` |
+| `update_iteration` | Changes an iteration's title, start date or duration, preserving item assignments. | `projectId`*, `fieldId`*, `iterationId`*, `title`, `startDate`, `duration`, `dryRun` |
+| `assign_issue_to_iteration` | Assigns an issue or pull request to an iteration by iteration ID. `set_item_field_value` does the same by iteration title. | `fieldId`*, `iterationId`*, and either `itemId` + `projectId`, or `owner` + `repo` + `issueNumber` + `projectNumber` |
+| `restore_iteration_snapshot` | Re-applies a snapshot written by `add_iteration` or `update_iteration`. | `snapshotPath`* |
 
----
+### Items (`src/tools/items.ts`)
 
-### `dryRun` on iteration changes
+Every tool in this group accepts `dryRun`.
 
-Both `add_iteration` and `update_iteration` accept `dryRun: true`. Nothing is mutated and no snapshot file is written; the two read queries run and the report comes back:
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `add_item_to_project` | Adds an issue or pull request to a project, optionally setting field values in the same call. Adding something already on the project returns the existing item. | project, `issue` or `contentId`, `fields` |
+| `set_item_field_value` | Sets one or more field values by field name: text, number, date, single select, multi select, iteration. | item, `field` + `value`, or `fields` (object of name to value) |
+| `clear_item_field_value` | Empties one or more fields. Clearing Assignees, Labels or Milestone changes the underlying issue, not only the project. | item, `field` or `fields` (array of names) |
+| `archive_item` | Archives an item. It keeps its field values. | item |
+| `unarchive_item` | Restores an archived item. | item |
+| `delete_item` | Removes an item from a project. The issue or pull request is untouched; a draft issue is deleted for good. | item, `confirm` |
+| `move_item` | Repositions an item after another item, or to the top when neither `afterId` nor `afterIssue` is given. | item, `afterId` or `afterIssue` |
+| `create_draft_issue` | Creates a draft issue in a project, optionally with assignees and field values. | project, `title`*, `body`, `assignees`, `fields` |
+| `update_draft_issue` | Changes a draft's title, body or assignees. `assignees` replaces the whole list. | `itemId` or `draftIssueId`, `title`, `body`, `assignees` |
+| `convert_draft_to_issue` | Converts a draft into an issue in a repository. The item keeps its field values. Cannot be undone. | `itemId` or `draftIssueId`, `repository`* (`owner/repo`) |
+
+Values accepted by `fields` and `value`: a string for text, a number for number, `"yyyy-mm-dd"` for date, an option name for single select, an array of option names for multi select, and an iteration title, `"@current"` or `"@next"` for iteration. Title, assignees, labels, milestone and repository belong to the issue, not to the project, and are rejected with a pointer to the tool that sets them.
+
+### Status (`src/tools/status.ts`)
+
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `update_item_status` | Sets the Status field of an item by option name, matched case-insensitively. An unknown status fails with the available options. `set_item_field_value` covers this and every other field. | `projectId`*, `itemId`*, `status`* |
+
+### Issues (`src/tools/issues.ts`, `src/tools/issue-meta.ts`)
+
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `create_issue` | Creates an issue, optionally with a milestone, labels, assignees, issue type, parent issue and placement on one or more boards. | `owner`*, `repo`*, `title`*, `body`*, `milestoneNumber`, `labels` (names), `labelIds`, `assignees`, `issueType`, `parentIssue`, `projects` (array of `{ owner, number, status }`) |
+| `update_issue` | Changes the title, body or state of an issue or pull request. Closes an issue with a reason, or reopens it. | issue, `title`, `body`, `state` (`open`, `closed`), `stateReason` (`completed`, `not_planned`, `duplicate`), `duplicateOf` |
+| `set_issue_type` | Sets or clears the issue type by name. Issues only. | issue, `type`* (a type name, or `null` to clear) |
+| `add_labels` | Adds labels by name. Existing labels are kept. | issue, `labels`*, `createMissing` |
+| `remove_labels` | Removes labels by name. Other labels are kept. | issue, `labels`* |
+| `set_labels` | Replaces all labels. An empty array removes every label. | issue, `labels`*, `createMissing` |
+| `add_assignees` | Assigns users by login. Existing assignees are kept. | issue, `assignees`* |
+| `remove_assignees` | Unassigns users by login. | issue, `assignees`* |
+| `add_blocked_by` | Marks an issue as blocked by another issue. Returns everything it is blocked by. | issue, `blockedBy`* |
+| `remove_blocked_by` | Removes a blocked-by dependency. | issue, `blockedBy`* |
+
+### Milestones (`src/tools/milestones.ts`)
+
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `create_milestone` | Creates a milestone in a repository. Returns its number and ID. | `owner`*, `repo`*, `title`*, `description`, `dueOn` (ISO 8601) |
+| `set_issue_milestone` | Sets or changes the milestone of an existing issue or pull request. | `owner`*, `repo`*, `issueNumber`*, `milestoneNumber`* (a number, or `null` to clear) |
+
+### Sub-issues (`src/tools/subissues.ts`)
+
+These three tools take node IDs. To read sub-issues use `list_sub_issues`; to create an issue directly as a sub-issue use `parentIssue` on `create_issue`.
+
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `add_subissue` | Adds a sub-issue to a parent issue. | `issueId`* (parent node ID), `subIssueId` or `subIssueUrl`, `replaceParent` |
+| `remove_subissue` | Removes a sub-issue from its parent. | `issueId`*, `subIssueId`* |
+| `reprioritize_subissue` | Moves a sub-issue within its parent's list. Give `afterId` or `beforeId`, not both. | `issueId`*, `subIssueId`*, `afterId` or `beforeId` |
+
+### Repositories (`src/tools/repositories.ts`)
+
+| Tool | What it does | Key inputs |
+|---|---|---|
+| `get_repository_info` | Returns the repository ID, the labels (id, name) and milestones (id, number, title) across all pages, and the available issue types. | `owner`*, `repo`* |
+
+## Notes on specific areas
+
+### Issue types
+
+Issue types (Task, Bug, Feature, or whatever the owner has defined) can be read and set by name:
+
+- **Read**: `list_issue_types` for a repository or an organization, and `issueTypes` in the result of `get_repository_info`. `list_project_items` and `list_sub_issues` report each issue's type.
+- **Set at creation**: `issueType` on `create_issue`.
+- **Set or clear later**: `set_issue_type`, next to `set_issue_milestone` in the flow for existing issues. Pass `type: null` (or an empty string) to clear it.
+
+Behaviour that is defined:
+
+- The name matches case-insensitively. An unknown name fails with `Issue type "X" not found in owner/repo. Available types: Task, Bug, Feature`. A type that exists but is disabled fails in the same way, naming it as disabled.
+- Pull requests have no issue type. `set_issue_type` on a pull request fails with a message that says so.
+- **User-owned repositories**: issue types are readable through `Repository.issueTypes` for user-owned and organization-owned repositories alike (observed in December 2026; Task, Bug and Feature by default). This differs from the earlier finding recorded on issue #31, where the field was `null` for user-owned repositories. What is still not possible is listing types for a user account on its own: `list_issue_types` without `repo` works for organizations only, so pass `repo` for a personal repository.
+- **A repository with no issue types**: `set_issue_type` and `create_issue` fail with a message that names the cause. For an organization-owned repository it says that no types are enabled and where an organization owner can add them (Settings > Planning > Issue types). For a user-owned repository it says there is nothing to set.
+- If the credential cannot read issue types, `get_repository_info` still returns everything else, with `issueTypes: null` and the reason in `issueTypesError`.
+
+### Iterations
+
+GitHub has no mutation for a single iteration: the whole iteration configuration is replaced, and that regenerates every iteration ID and detaches every item's assignment. `add_iteration` and `update_iteration` therefore:
+
+1. Snapshot every item-to-iteration value and write it to disk under `~/.config/github-projects-mcp/iteration-snapshots/`. If the file cannot be written, the call fails before mutating anything.
+2. Replace the configuration.
+3. Re-apply the assignments by iteration title, one mutation per assigned item.
+
+The result includes `snapshotPath` and `assignmentsRestored: { restored, failed, byIteration }`, so a partial restore is visible. On a large board the restore takes minutes; if the process dies in that window the values are not recoverable from the API, and the snapshot is replayed with `restore_iteration_snapshot`. That tool re-applies assignments against the field's current iteration IDs, read fresh; the IDs in the file are only there for a person reading it.
+
+- **Titles must be unique.** The restore is keyed by title, the only identifier that survives the mutation. A call that would leave two iterations with the same title is refused.
+- **Renames are remapped.** When `update_iteration` changes a title, items on that iteration follow it to the new title.
+- **`create_iteration_field`** refuses to reconfigure a field of the same name that already holds iterations. If such a field exists but is empty, it is adopted and configured, and the result carries `"adopted": true`.
+
+`dryRun: true` on `add_iteration` or `update_iteration` mutates nothing and writes no snapshot file:
 
 ```jsonc
 {
@@ -451,428 +446,74 @@ Both `add_iteration` and `update_iteration` accept `dryRun: true`. Nothing is mu
   "iterationsBefore": [
     { "id": "bab3ba50", "title": "Phase 7: A", "startDate": "2026-08-17", "duration": 14 }
   ],
-  // As they would be. No ids — every one is regenerated by the mutation.
+  // As they would be. No ids: every one is regenerated by the mutation.
   "iterationsAfter": [
     { "title": "Phase 7: B", "startDate": "2026-08-17", "duration": 14 }
   ],
-  // Non-null when a title change is detected, so you can confirm the remap engaged.
+  // Non-null when a title change is detected.
   "rename": { "from": "Phase 7: A", "to": "Phase 7: B", "assignmentsRemapped": 1 },
-  // Keyed by the titles the restore will use, post-remap.
+  // Keyed by the titles the restore will use, after the remap.
   "assignments": { "total": 24, "byIteration": { "Phase 7: B": 1, "Phase 6": 23 } }
 }
 ```
 
-Diffing `assignments.byIteration` from the dry run against `assignmentsRestored.byIteration` from the real call is the strongest verification available without a transaction.
+Comparing `assignments.byIteration` from the dry run with `assignmentsRestored.byIteration` from the real call verifies the result.
 
----
+### Select field options
 
-### `restore_iteration_snapshot`
+`update_project_field` sends the existing option IDs back to GitHub, which is what keeps item values attached when options are renamed, recolored or reordered. It does not rely on that alone: when options change it snapshots the item values to `~/.config/github-projects-mcp/field-snapshots/` first, re-reads them after the mutation, and restores any that went missing. A rename of the field itself changes no option and writes no snapshot. Removing an option that items hold clears that value from those items and needs `confirmRemoval: true`.
 
-Re-apply a snapshot written by `add_iteration` or `update_iteration`. Use it when a call reported entries under `assignmentsRestored.failed`, or when a call was interrupted before its restore finished. Idempotent — re-applying an assignment an item already has is a no-op.
+## Known API limits
 
-**Parameters:**
-- `snapshotPath` (string, required): Path from the `snapshotPath` field of an `add_iteration` or `update_iteration` response
+These are limits of GitHub's API, not of this server. The tools report them instead of failing silently.
 
-**Example:**
-```typescript
+- **Built-in workflows** can be listed and deleted, not created, edited, enabled or disabled. A deleted workflow can only be rebuilt in the GitHub UI.
+- **Views**: the name, layout, filter and visible fields can be set. Sorting, grouping, the board's column field and slicing cannot; `list_project_views` returns them read-only and they are changed in the GitHub UI.
+- **Item position is project-global.** `move_item` changes the item's rank in the project's manual order, which every view shares and which shows only in views without a sort. It does not move an item between board columns; that is the Status (or other grouping) field.
+- **Templates are organization-only.** `mark_project_as_template` rejects a user-owned project.
+- **A field's data type cannot be changed.** Create a new field and move the values.
+- **Items can be ordered by board position only** when listing.
+- **Issue types cannot be listed for a user account**, only for an organization or a repository.
+
+## Example
+
+Create an issue on a board with its metadata, then move it along:
+
+```jsonc
+// 1. create_issue: labels by name, type, parent and board placement in one call
 {
-  "snapshotPath": "/Users/you/.config/github-projects-mcp/iteration-snapshots/PVT_kwHOAwJiCM4BNC20-2026-08-28T12-34-56-789Z.json"
+  "owner": "octo-org",
+  "repo": "website",
+  "title": "Checkout fails for saved cards",
+  "body": "Steps to reproduce ...",
+  "labels": ["bug", "priority:high"],
+  "issueType": "Bug",
+  "parentIssue": "120",
+  "projects": [{ "number": 7, "status": "Todo" }]
 }
-```
 
-Assignments are re-applied against the field's *current* iteration ids, read fresh — the ids in the snapshot are only there for a human reading the file.
-
----
-
-### `add_subissue`
-
-Add a sub-issue to a parent issue.
-
-**Parameters:**
-- `issueId` (string, required): Node ID of the parent issue
-- `subIssueId` (string, optional): Node ID of the sub-issue
-- `subIssueUrl` (string, optional): URL of the sub-issue
-- `replaceParent` (boolean, optional): Replace parent issue if one already exists
-
-**Example:**
-```typescript
+// 2. set_item_field_value: several fields by name
 {
-  "issueId": "I_kwDOPxqaGM6RkGzw",
-  "subIssueId": "I_kwDOPxqaGM6RkHAB"
+  "owner": "octo-org",
+  "projectNumber": 7,
+  "issue": "octo-org/website#134",
+  "fields": { "Status": "In Progress", "Sprint": "@current", "Estimate": 3 }
 }
-```
 
-**Returns:**
-```json
+// 3. list_project_items: what is in progress this sprint
 {
-  "success": true,
-  "message": "Sub-issue added successfully"
+  "owner": "octo-org",
+  "projectNumber": 7,
+  "query": "status:\"In Progress\" iteration:@current"
 }
 ```
-
----
-
-### `remove_subissue`
-
-Remove a sub-issue from a parent issue.
-
-**Parameters:**
-- `issueId` (string, required): Node ID of the parent issue
-- `subIssueId` (string, required): Node ID of the sub-issue to remove
-
-**Example:**
-```typescript
-{
-  "issueId": "I_kwDOPxqaGM6RkGzw",
-  "subIssueId": "I_kwDOPxqaGM6RkHAB"
-}
-```
-
-**Returns:**
-```json
-{
-  "success": true,
-  "message": "Sub-issue removed successfully"
-}
-```
-
----
-
-### `reprioritize_subissue`
-
-Reprioritize a sub-issue within a parent issue.
-
-**Parameters:**
-- `issueId` (string, required): Node ID of the parent issue
-- `subIssueId` (string, required): Node ID of the sub-issue to reprioritize
-- `afterId` (string, optional): ID of the sub-issue to be prioritized after
-- `beforeId` (string, optional): ID of the sub-issue to be prioritized before
-
-**Note:** Specify either `afterId` OR `beforeId`, not both.
-
-**Example:**
-```typescript
-{
-  "issueId": "I_kwDOPxqaGM6RkGzw",
-  "subIssueId": "I_kwDOPxqaGM6RkHAB",
-  "afterId": "I_kwDOPxqaGM6RkHCD"
-}
-```
-
-**Returns:**
-```json
-{
-  "success": true,
-  "message": "Sub-issue reprioritized successfully"
-}
-```
-
----
-
-### `update_item_status`
-
-Update the status of a project item using human-readable status values.
-
-**Parameters:**
-- `projectId` (string, required): Project node ID
-- `itemId` (string, required): Project item node ID
-- `status` (string, required): Human-readable status (e.g., "Todo", "In Progress", "Done")
-
-**Note:** The tool automatically finds the Status field and matches the status name (case-insensitive). It will show available options if the status is not found.
-
-**Example:**
-```typescript
-{
-  "projectId": "PVT_kwHOAwJiCM4BNC20",
-  "itemId": "PVTI_lAHOAwJiCM4BNC20zgXYZ...",
-  "status": "In Progress"
-}
-```
-
-**Returns:**
-```json
-{
-  "success": true,
-  "message": "Status updated to 'In Progress'",
-  "itemId": "PVTI_lAHOAwJiCM4BNC20zgXYZ..."
-}
-```
-
----
-
-### `update_project_settings`
-
-Update project settings like title, description, README, or visibility.
-
-**Parameters:**
-- `projectId` (string, required): Project node ID
-- `title` (string, optional): New project title
-- `shortDescription` (string, optional): New short description
-- `readme` (string, optional): New README content (markdown)
-- `public` (boolean, optional): Set project visibility (true = public, false = private)
-
-**Example:**
-```typescript
-{
-  "projectId": "PVT_kwHOAwJiCM4BNC20",
-  "title": "Q1 2025 Product Launch",
-  "shortDescription": "Sprint planning for v2.0 release",
-  "public": true
-}
-```
-
-**Returns:**
-```json
-{
-  "success": true,
-  "message": "Project settings updated successfully",
-  "project": {
-    "id": "PVT_kwHOAwJiCM4BNC20",
-    "title": "Q1 2025 Product Launch",
-    "shortDescription": "Sprint planning for v2.0 release",
-    "public": true,
-    "url": "https://github.com/users/joaodotwork/projects/7"
-  }
-}
-```
-
----
-
-### `get_repository_info`
-
-Get repository ID, labels, and milestones.
-
-**Parameters:**
-- `owner` (string, required): Repository owner
-- `repo` (string, required): Repository name
-
-**Example:**
-```typescript
-{
-  "owner": "joaodotwork",
-  "repo": "dpds-arkiv"
-}
-```
-
-**Returns:**
-```json
-{
-  "id": "R_kgDOPxqaGA",
-  "name": "dpds-arkiv",
-  "labels": {
-    "nodes": [
-      { "id": "LA_kwDOPxqaGM8...", "name": "priority:high" },
-      ...
-    ]
-  },
-  "milestones": {
-    "nodes": [
-      { "id": "MI_kwDOPxqaGM4...", "number": 4, "title": "Epic 1..." },
-      ...
-    ]
-  }
-}
-```
-
----
-
-### `get_project_info`
-
-Get project ID, fields, and iteration IDs.
-
-**Parameters:**
-- `owner` (string, required): Project owner
-- `projectNumber` (number, required): Project number
-
-**Example:**
-```typescript
-{
-  "owner": "joaodotwork",
-  "projectNumber": 7
-}
-```
-
-**Returns:**
-```json
-{
-  "id": "PVT_kwHOAwJiCM4BNC20",
-  "title": "v1.0 Production Release",
-  "number": 7,
-  "fields": {
-    "nodes": [
-      {
-        "id": "PVTIF_lAHOAwJiCM4BNC20zg8J544",
-        "name": "Sprint",
-        "dataType": "ITERATION",
-        "configuration": {
-          "iterations": [...]
-        }
-      },
-      ...
-    ]
-  }
-}
-```
-
-### `create_project_status_update`
-
-Create a status update for a project board.
-
-**Parameters:**
-- `projectId` (string, required): Project node ID
-- `status` (string, required): The status level (`INACTIVE`, `ON_TRACK`, `AT_RISK`, `OFF_TRACK`, `COMPLETE`)
-- `body` (string, optional): Status update body (markdown)
-- `startDate` (string, optional): Start date (YYYY-MM-DD)
-- `targetDate` (string, optional): Target date (YYYY-MM-DD)
-
-**Example:**
-```typescript
-{
-  "projectId": "PVT_kwHOAwJiCM4BNC20",
-  "status": "ON_TRACK",
-  "body": "Project is proceeding as planned. All milestones for this week are met."
-}
-```
-
----
-
-### `get_project_status_updates`
-
-Get recent status updates for a project.
-
-**Parameters:**
-- `projectId` (string, required): Project node ID
-- `limit` (number, optional): Number of updates to retrieve (default: 5)
-
-**Example:**
-```typescript
-{
-  "projectId": "PVT_kwHOAwJiCM4BNC20",
-  "limit": 3
-}
-```
-
-## Usage Examples
-
-### Example 1: Create Complete Sprint Setup
-
-```typescript
-// 1. Create project
-const project = await create_project({
-  owner: "joaodotwork",
-  title: "v1.0 Production Release",
-  description: "Sprint to ship v1.0"
-});
-
-// 2. Create milestones
-const milestone1 = await create_milestone({
-  owner: "joaodotwork",
-  repo: "dpds-arkiv",
-  title: "Epic 1: GitHub Metadata Workflow",
-  description: "Automate GitHub Projects sync (1 issue)"
-});
-
-// 3. Get repository info (for label IDs)
-const repoInfo = await get_repository_info({
-  owner: "joaodotwork",
-  repo: "dpds-arkiv"
-});
-
-// 4. Create issue
-const issue = await create_issue({
-  owner: "joaodotwork",
-  repo: "dpds-arkiv",
-  title: "Implement GitHub Projects Sync Workflow",
-  body: "...",
-  milestoneNumber: milestone1.number,
-  labelIds: [repoInfo.labels.nodes[0].id],
-  assignees: ["joaodotwork"]
-});
-
-// 5. Add issue to project
-await add_issue_to_project({
-  projectId: project.id,
-  issueId: issue.id
-});
-
-// 6. Create iteration field
-const iterationField = await create_iteration_field({
-  projectId: project.id,
-  fieldName: "Sprint",
-  duration: 7,
-  startDate: "2026-01-20",
-  iterations: [
-    { title: "Week 1", startDate: "2026-01-20", duration: 7 },
-    { title: "Week 2", startDate: "2026-01-27", duration: 7 },
-    { title: "Week 3", startDate: "2026-02-03", duration: 7 }
-  ]
-});
-
-// 7. Assign issue to iteration
-await assign_issue_to_iteration({
-  owner: "joaodotwork",
-  repo: "dpds-arkiv",
-  projectNumber: project.number,
-  issueNumber: issue.number,
-  fieldId: iterationField.id,
-  iterationId: iterationField.configuration.iterations[0].id
-});
-```
-
-### Example 2: Bulk Create Issues
-
-```typescript
-const issues = [
-  {
-    title: "Issue 1",
-    body: "Description...",
-    milestoneNumber: 4
-  },
-  {
-    title: "Issue 2",
-    body: "Description...",
-    milestoneNumber: 5
-  }
-];
-
-for (const issueData of issues) {
-  const issue = await create_issue({
-    owner: "joaodotwork",
-    repo: "dpds-arkiv",
-    ...issueData
-  });
-
-  await add_issue_to_project({
-    projectId: "PVT_kwHOAwJiCM4BNC20",
-    issueId: issue.id
-  });
-}
-```
-
-## Troubleshooting
-
-### "401 Unauthorized" Error
-
-- Call the `auth_status` tool: it shows which credential is in use, its scopes, or why each source failed
-- **GitHub CLI:** run `gh auth login -s project,read:org`, or `gh auth refresh -s project,read:org` if the `project` scope is missing
-- **Token in an environment variable:** check it is valid and has `repo` and `project` scopes
-- No restart is needed after fixing the login; the next tool call re-reads the credential
-
-### "Issue not found in project" Error
-
-- Ensure the issue has been added to the project first using `add_issue_to_project`
-- Verify the `projectNumber` is correct
-
-### MCP Server Not Loading
-
-- Check Claude Desktop config file path
-- Verify JSON syntax in config file
-- Restart Claude Desktop completely
-- Check logs: `~/Library/Logs/Claude/mcp*.log`
 
 ## Development
 
 ```bash
+git clone https://github.com/joaodotwork/plantas-github-projects-mcp.git
+cd plantas-github-projects-mcp
+
 # Install dependencies (this project uses pnpm)
 pnpm install
 
@@ -887,12 +528,16 @@ pnpm test
 
 # Type-check everything, including tests
 # (the build compiles tsconfig.build.json, which excludes *.test.ts so
-#  tests are not published to npm — this checks them anyway)
+#  tests are not published to npm; this checks them anyway)
 pnpm run typecheck
 
-# Test locally
+# Run the built server over stdio
 node dist/index.js
 ```
+
+Layout: `src/index.ts` is the stdio entry point, `src/server.ts` builds the server, `src/auth/` resolves credentials, and each file in `src/tools/` exports the tools of one area. `src/tools/modules.ts` lists the modules and `src/tools/registry.ts` assembles them, failing at startup on a duplicate tool name.
+
+`src/docs.test.ts` fails when the tool reference above does not list exactly the registered tools, or when the version in `src/server.ts` and `package.json` differ.
 
 CI runs build, typecheck, and tests on every push and pull request across Node 22 and 24,
 and fails if `package-lock.json` or `yarn.lock` reappears alongside `pnpm-lock.yaml`.
@@ -907,4 +552,4 @@ João Doria de Souza ([@joaodotwork](https://github.com/joaodotwork))
 
 ---
 
-**Built with the MCP SDK** - Model Context Protocol for Claude Desktop
+**Built with the MCP SDK** - Model Context Protocol
