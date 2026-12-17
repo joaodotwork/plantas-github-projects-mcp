@@ -13,6 +13,7 @@ import {
   writeIterationSnapshot,
   readIterationSnapshot,
 } from "./iteration-snapshots.js";
+import { restoreVerification } from "../lib/verify-restore.js";
 
 // The real store writes under ~/.config; these tests only care that it is called
 // with the right payload at the right point in the sequence.
@@ -25,10 +26,41 @@ const mockWrite = vi.mocked(writeIterationSnapshot);
 const mockRead = vi.mocked(readIterationSnapshot);
 
 beforeEach(() => {
+  // No real waiting between restore retries.
+  restoreVerification.delayMs = 0;
+  restoreVerification.retries = 2;
   mockWrite.mockClear();
   mockWrite.mockReturnValue("/snap/fake-snapshot.json");
   mockRead.mockReset();
 });
+
+/**
+ * The verifying read that follows a restore (`nodes(ids:)`), answered the way
+ * GitHub does when every write landed: each item holds the iteration id of the
+ * last `updateProjectV2ItemFieldValue` the mock received for it. `lost` names
+ * items whose value did not stick.
+ */
+function verifyReadEchoingWrites(mock: ReturnType<typeof vi.fn>, lost: string[] = []) {
+  return (_query: string, variables: any) => {
+    const written = new Map<string, string>();
+    for (const [query, vars] of mock.mock.calls as Array<[string, any]>) {
+      if (query.includes("updateProjectV2ItemFieldValue")) {
+        written.set(vars.itemId, vars.iterationId);
+      }
+    }
+    return Promise.resolve({
+      nodes: (variables.ids as string[]).map((id) => ({
+        id,
+        fieldValueByName:
+          written.has(id) && !lost.includes(id)
+            ? { iterationId: written.get(id), title: "ignored" }
+            : null,
+      })),
+    });
+  };
+}
+
+const SET_VALUE_OK = { updateProjectV2ItemFieldValue: { projectV2Item: { id: "item" } } };
 
 // Helpers to capture what was sent to the GraphQL client
 function captureCall(mock: ReturnType<typeof vi.fn>, callIndex: number) {
@@ -110,6 +142,42 @@ describe("createIterationField", () => {
 
   // The partial-state hazard from #21/#22: an earlier run left an empty field behind, so the
   // retry must be able to adopt it rather than dead-ending on the duplicate name.
+  // Found in the live run: an iteration already in the past was created but
+  // missing from the result, because GitHub files it under completedIterations.
+  it("returns completed iterations too", async () => {
+    const past = { id: "it-past", title: "Sprint 0", startDate: "2020-01-06", duration: 7 };
+    const gql = vi.fn().mockResolvedValueOnce({
+      createProjectV2Field: {
+        projectV2Field: {
+          id: "field-abc",
+          name: "Sprint",
+          configuration: { duration: 7, startDay: 1, iterations: INPUT.iterations, completedIterations: [past] },
+        },
+      },
+    }) as unknown as GraphQLFn;
+
+    const field = await createIterationField(gql, INPUT);
+
+    const { query } = captureCall(vi.mocked(gql), 0);
+    expect(query).toMatch(/completedIterations\s*\{\s*id\s+title\s+startDate\s+duration\s*\}/);
+    expect(field.configuration.completedIterations).toEqual([past]);
+    expect(field.configuration.iterations).toEqual(INPUT.iterations);
+  });
+
+  it("asks for completed iterations when it adopts a stranded field as well", async () => {
+    const gql = vi.fn()
+      .mockRejectedValueOnce(new Error("Name has already been taken"))
+      .mockResolvedValueOnce({
+        node: { fields: { nodes: [{ id: "field-old", name: "Sprint", configuration: { iterations: [], completedIterations: [] } }] } },
+      })
+      .mockResolvedValueOnce({
+        updateProjectV2Field: { projectV2Field: { id: "field-old", name: "Sprint", configuration: { iterations: [], completedIterations: [] } } },
+      }) as unknown as GraphQLFn;
+
+    await createIterationField(gql, INPUT);
+    expect(captureCall(vi.mocked(gql), 2).query).toMatch(/completedIterations\s*\{\s*id\s+title/);
+  });
+
   it("adopts an existing field of the same name instead of failing on the duplicate", async () => {
     const gql = vi.fn()
       .mockRejectedValueOnce(new Error("Name has already been taken"))
@@ -541,7 +609,8 @@ type Iter = { id: string; title: string; startDate: string; duration: number };
  *   1. getIterationFieldConfig query
  *   2. snapshotIterationAssignments query
  *   3. updateProjectV2Field mutation
- * followed by one restore mutation per snapshotted assignment.
+ * followed by one restore mutation per snapshotted assignment and, when there
+ * was anything to restore, the read that verifies it.
  *
  * The config shape mirrors GitHub's real schema: `ProjectV2IterationFieldConfiguration`
  * exposes `duration`, `startDay`, `iterations`, `completedIterations` — and notably
@@ -598,6 +667,8 @@ function mockWithFieldConfig(
       updateProjectV2ItemFieldValue: { projectV2Item: { id: "item" } },
     });
   }
+  // n+1. verification read
+  if (assignments.length > 0) mock.mockImplementationOnce(verifyReadEchoingWrites(mock));
 
   return mock as unknown as GraphQLFn;
 }
@@ -785,6 +856,8 @@ describe("addIteration", () => {
 
     expect(result.assignmentsRestored).toEqual({
       restored: 1,
+      verified: 1,
+      retried: 0,
       failed: [],
       byIteration: { "Sprint 1": 1 },
     });
@@ -794,6 +867,101 @@ describe("addIteration", () => {
     expect(query).toContain("updateProjectV2ItemFieldValue");
     expect(variables.itemId).toBe("item-1");
     expect(variables.iterationId).toBe("REGENERATED");
+
+    // Then exactly one read verifies it, by item id and field name, and nothing follows.
+    const verify = captureCall(vi.mocked(gql), MUTATION_CALL + 2);
+    expect(verify.query).toContain("nodes(ids: $ids)");
+    expect(verify.query).toContain("iterationId");
+    expect(verify.variables).toEqual({ ids: ["item-1"], fieldName: "Sprint" });
+    expect(vi.mocked(gql)).toHaveBeenCalledTimes(MUTATION_CALL + 3);
+  });
+
+  // Found in the live run: an archived item holding an iteration lost it for
+  // good, because the snapshot left archived items out and GitHub rejects a
+  // field update on an archived item.
+  it("snapshots archived items and restores them by unarchiving for one write", async () => {
+    const field = {
+      updateProjectV2Field: {
+        projectV2Field: {
+          id: "field-abc",
+          name: "Sprint",
+          configuration: {
+            iterations: [
+              { id: "REGENERATED", title: "Sprint 1", startDate: "2026-01-01", duration: 7 },
+              { id: "iter-new", title: "Sprint 2", startDate: "2026-01-08", duration: 7 },
+            ],
+            completedIterations: [],
+          },
+        },
+      },
+    };
+    const gql = vi.fn()
+      .mockResolvedValueOnce({
+        node: {
+          fields: {
+            nodes: [
+              {
+                id: "field-abc",
+                name: "Sprint",
+                configuration: {
+                  duration: 7,
+                  startDay: 1,
+                  iterations: [{ id: "iter-1", title: "Sprint 1", startDate: "2026-01-01", duration: 7 }],
+                  completedIterations: [],
+                },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        node: {
+          items: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              {
+                id: "item-archived",
+                content: { __typename: "Issue", number: 7 },
+                fieldValueByName: { title: "Sprint 1" },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce(field)
+      .mockRejectedValueOnce(new Error("The item is archived and cannot be updated"))
+      .mockResolvedValueOnce({ unarchiveProjectV2Item: { item: { id: "item-archived" } } })
+      .mockResolvedValueOnce({ updateProjectV2ItemFieldValue: { projectV2Item: { id: "item-archived" } } })
+      .mockResolvedValueOnce({ archiveProjectV2Item: { item: { id: "item-archived" } } });
+    gql.mockImplementationOnce(verifyReadEchoingWrites(gql));
+
+    const result: any = await addIteration(gql as unknown as GraphQLFn, {
+      projectId: "proj-xyz",
+      fieldId: "field-abc",
+      title: "Sprint 2",
+      startDate: "2026-01-08",
+      duration: 7,
+    });
+
+    expect(captureCall(gql, 1).query).toContain("archivedStates: [ARCHIVED, NOT_ARCHIVED]");
+    expect(result.assignmentsRestored).toEqual({
+      restored: 1,
+      verified: 1,
+      retried: 0,
+      failed: [],
+      byIteration: { "Sprint 1": 1 },
+      rearchived: 1,
+    });
+    expect(captureCall(gql, 7).query).toContain("nodes(ids: $ids)");
+    expect(gql).toHaveBeenCalledTimes(8);
+    const names = [3, 4, 5, 6].map((i) => /(\w+)\(input:/.exec(captureCall(gql, i).query)![1]);
+    expect(names).toEqual([
+      "updateProjectV2ItemFieldValue",
+      "unarchiveProjectV2Item",
+      "updateProjectV2ItemFieldValue",
+      "archiveProjectV2Item",
+    ]);
+    expect(captureCall(gql, 6).variables).toEqual({ projectId: "proj-xyz", itemId: "item-archived" });
   });
 
   it("reports assignments it could not restore instead of failing silently", async () => {
@@ -827,6 +995,13 @@ describe("addIteration", () => {
     expect(result.assignmentsRestored.restored).toBe(0);
     expect(result.assignmentsRestored.failed).toHaveLength(1);
     expect(result.assignmentsRestored.failed[0].label).toBe("Issue #42");
+    expect(result.assignmentsRestored.failed[0].reason).toBe(
+      "The field has no iteration titled 'Sprint 1'",
+    );
+    // A failure names the file to replay.
+    expect(result.assignmentsRestored.snapshotPath).toBe("/snap/fake-snapshot.json");
+    // Nothing was written, so there is nothing to verify: no read after the mutation.
+    expect(vi.mocked(gql)).toHaveBeenCalledTimes(MUTATION_CALL + 1);
   });
 
   it("throws when field is not found", async () => {
@@ -960,6 +1135,8 @@ describe("updateIteration", () => {
     // Snapshot said "Sprint 1"; the iteration is now "Renamed". Restore must follow it.
     expect(result.assignmentsRestored).toEqual({
       restored: 1,
+      verified: 1,
+      retried: 0,
       failed: [],
       byIteration: { Renamed: 1 },
     });
@@ -1386,6 +1563,343 @@ describe("snapshot persistence", () => {
   });
 });
 
+// A live run once reported `restored: 3, failed: []` while one item's iteration
+// was missing afterwards. Every write had been accepted, so the restore now
+// reads the values back and writes again what is not there.
+describe("restore verification", () => {
+  const EXISTING = [
+    { id: "iter-1", title: "Sprint 1", startDate: "2026-01-01", duration: 7 },
+  ];
+  const MUTATION_RESULT = {
+    updateProjectV2Field: {
+      projectV2Field: {
+        id: "field-abc",
+        name: "Sprint",
+        configuration: {
+          iterations: [
+            { id: "REGENERATED", title: "Sprint 1", startDate: "2026-01-01", duration: 7 },
+            { id: "iter-new", title: "Sprint 2", startDate: "2026-01-08", duration: 7 },
+          ],
+          completedIterations: [],
+        },
+      },
+    },
+  };
+  const ASSIGNMENTS = [
+    { itemId: "item-1", number: 41, title: "Sprint 1" },
+    { itemId: "item-2", number: 42, title: "Sprint 1" },
+    { itemId: "item-3", number: 43, title: "Sprint 1" },
+  ];
+  const ADD = {
+    projectId: "proj-xyz",
+    fieldId: "field-abc",
+    title: "Sprint 2",
+    startDate: "2026-01-08",
+    duration: 7,
+  };
+
+  /** Config, snapshot, field update, three writes: everything up to the first verifying read. */
+  function untilFirstVerify() {
+    const mock = vi.fn()
+      .mockResolvedValueOnce({
+        node: {
+          fields: {
+            nodes: [
+              {
+                id: "field-abc",
+                name: "Sprint",
+                configuration: { duration: 7, startDay: 1, iterations: EXISTING, completedIterations: [] },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        node: {
+          items: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: ASSIGNMENTS.map((a) => ({
+              id: a.itemId,
+              content: { __typename: "Issue", number: a.number },
+              fieldValueByName: { title: a.title },
+            })),
+          },
+        },
+      })
+      .mockResolvedValueOnce(MUTATION_RESULT)
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockResolvedValueOnce(SET_VALUE_OK);
+    return mock;
+  }
+  const kinds = (mock: ReturnType<typeof vi.fn>, from: number) =>
+    mock.mock.calls.slice(from).map(([query, vars]: any) =>
+      query.includes("nodes(ids: $ids)")
+        ? `verify ${vars.ids.join(",")}`
+        : `write ${vars.itemId}`,
+    );
+
+  it("costs one read and no retry when every value is in place first time", async () => {
+    const gql = untilFirstVerify();
+    gql.mockImplementationOnce(verifyReadEchoingWrites(gql));
+    restoreVerification.delayMs = 60_000; // would time the test out if it slept
+
+    const result: any = await addIteration(gql as unknown as GraphQLFn, ADD);
+
+    expect(result.assignmentsRestored).toEqual({
+      restored: 3,
+      verified: 3,
+      retried: 0,
+      failed: [],
+      byIteration: { "Sprint 1": 3 },
+    });
+    expect(kinds(gql, 6)).toEqual(["verify item-1,item-2,item-3"]);
+  });
+
+  it("writes again an item whose value is missing, and reports it as retried", async () => {
+    const gql = untilFirstVerify();
+    gql
+      // First check: item-2 is not there although its write was accepted.
+      .mockImplementationOnce(verifyReadEchoingWrites(gql, ["item-2"]))
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockImplementationOnce(verifyReadEchoingWrites(gql));
+
+    const result: any = await addIteration(gql as unknown as GraphQLFn, ADD);
+
+    expect(kinds(gql, 6)).toEqual([
+      "verify item-1,item-2,item-3",
+      "write item-2",
+      // Only the item that was missing is read again.
+      "verify item-2",
+    ]);
+    expect(captureCall(gql, 7).variables).toMatchObject({ itemId: "item-2", iterationId: "REGENERATED" });
+    expect(result.assignmentsRestored).toEqual({
+      restored: 3,
+      verified: 3,
+      retried: 1,
+      failed: [],
+      byIteration: { "Sprint 1": 3 },
+    });
+  });
+
+  it("waits before a retry", async () => {
+    const gql = untilFirstVerify();
+    gql
+      .mockImplementationOnce(verifyReadEchoingWrites(gql, ["item-2"]))
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockImplementationOnce(verifyReadEchoingWrites(gql));
+    restoreVerification.delayMs = 40;
+
+    const started = Date.now();
+    await addIteration(gql as unknown as GraphQLFn, ADD);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(35);
+  });
+
+  it("lists an item still missing after the retries under failed, with the reason and the snapshot", async () => {
+    const gql = untilFirstVerify();
+    gql
+      .mockImplementationOnce(verifyReadEchoingWrites(gql, ["item-2"]))
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockImplementationOnce(verifyReadEchoingWrites(gql, ["item-2"]))
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockImplementationOnce(verifyReadEchoingWrites(gql, ["item-2"]));
+
+    const result: any = await addIteration(gql as unknown as GraphQLFn, ADD);
+
+    // Bounded: two retries, then it stops.
+    expect(kinds(gql, 6)).toEqual([
+      "verify item-1,item-2,item-3",
+      "write item-2",
+      "verify item-2",
+      "write item-2",
+      "verify item-2",
+    ]);
+    expect(result.assignmentsRestored).toEqual({
+      restored: 2,
+      verified: 2,
+      retried: 1,
+      failed: [
+        {
+          itemId: "item-2",
+          label: "Issue #42",
+          iterationTitle: "Sprint 1",
+          reason:
+            "The value is not on the item after 2 retries (every write was accepted by the API). " +
+            "Run restore_iteration_snapshot with /snap/fake-snapshot.json",
+        },
+      ],
+      byIteration: { "Sprint 1": 2 },
+      snapshotPath: "/snap/fake-snapshot.json",
+    });
+    expect(result.snapshotPath).toBe("/snap/fake-snapshot.json");
+  });
+
+  it("treats an item on another iteration as missing", async () => {
+    const gql = untilFirstVerify();
+    gql
+      .mockResolvedValueOnce({
+        nodes: [
+          { id: "item-1", fieldValueByName: { iterationId: "REGENERATED" } },
+          { id: "item-2", fieldValueByName: { iterationId: "iter-new" } },
+          { id: "item-3", fieldValueByName: { iterationId: "REGENERATED" } },
+        ],
+      })
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockImplementationOnce(verifyReadEchoingWrites(gql));
+
+    const result: any = await addIteration(gql as unknown as GraphQLFn, ADD);
+    expect(result.assignmentsRestored).toMatchObject({ restored: 3, verified: 3, retried: 1, failed: [] });
+  });
+
+  it("says so when the verifying read fails, instead of claiming the values are verified", async () => {
+    const gql = untilFirstVerify();
+    gql.mockRejectedValueOnce(new Error("502 Bad Gateway"));
+
+    const result: any = await addIteration(gql as unknown as GraphQLFn, ADD);
+
+    expect(result.assignmentsRestored).toEqual({
+      restored: 3,
+      verified: 0,
+      retried: 0,
+      failed: [],
+      byIteration: { "Sprint 1": 3 },
+      unverified: 3,
+      verificationError: "502 Bad Gateway",
+      snapshotPath: "/snap/fake-snapshot.json",
+    });
+  });
+
+  it("keeps the reason of a write the API refused, and does not retry it", async () => {
+    const gql = vi.fn()
+      .mockImplementationOnce(untilFirstVerify())
+      .mockImplementationOnce(() => Promise.resolve({
+        node: {
+          items: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{ id: "item-1", content: { __typename: "Issue", number: 41 }, fieldValueByName: { title: "Sprint 1" } }],
+          },
+        },
+      }))
+      .mockResolvedValueOnce(MUTATION_RESULT)
+      .mockRejectedValueOnce(new Error("Resource not accessible"));
+
+    const result: any = await addIteration(gql as unknown as GraphQLFn, ADD);
+    expect(result.assignmentsRestored).toMatchObject({
+      restored: 0,
+      verified: 0,
+      failed: [{ itemId: "item-1", reason: "Resource not accessible" }],
+      snapshotPath: "/snap/fake-snapshot.json",
+    });
+    expect(gql).toHaveBeenCalledTimes(4);
+  });
+
+  it("retries an archived item through unarchive, set, archive again", async () => {
+    const archived = new Error("The item is archived and cannot be updated");
+    const gql = vi.fn()
+      .mockImplementationOnce(untilFirstVerify())
+      .mockResolvedValueOnce({
+        node: {
+          items: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{ id: "item-1", content: { __typename: "Issue", number: 41 }, fieldValueByName: { title: "Sprint 1" } }],
+          },
+        },
+      })
+      .mockResolvedValueOnce(MUTATION_RESULT)
+      // first write
+      .mockRejectedValueOnce(archived)
+      .mockResolvedValueOnce({ unarchiveProjectV2Item: { item: { id: "item-1" } } })
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockResolvedValueOnce({ archiveProjectV2Item: { item: { id: "item-1" } } })
+      // first check: not there
+      .mockResolvedValueOnce({ nodes: [{ id: "item-1", fieldValueByName: null }] })
+      // retry
+      .mockRejectedValueOnce(archived)
+      .mockResolvedValueOnce({ unarchiveProjectV2Item: { item: { id: "item-1" } } })
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockResolvedValueOnce({ archiveProjectV2Item: { item: { id: "item-1" } } })
+      .mockResolvedValueOnce({ nodes: [{ id: "item-1", fieldValueByName: { iterationId: "REGENERATED" } }] });
+
+    const result: any = await addIteration(gql as unknown as GraphQLFn, ADD);
+
+    expect(result.assignmentsRestored).toEqual({
+      restored: 1,
+      verified: 1,
+      retried: 1,
+      failed: [],
+      byIteration: { "Sprint 1": 1 },
+      // One item, however many times it was taken out of the archive.
+      rearchived: 1,
+    });
+    const names = gql.mock.calls.slice(8, 12).map(([q]: any) => /(\w+)\(input:/.exec(q)![1]);
+    expect(names).toEqual([
+      "updateProjectV2ItemFieldValue",
+      "unarchiveProjectV2Item",
+      "updateProjectV2ItemFieldValue",
+      "archiveProjectV2Item",
+    ]);
+    expect(gql).toHaveBeenCalledTimes(13);
+  });
+
+  it("verifies a snapshot replay the same way", async () => {
+    mockRead.mockReturnValue({
+      version: 1,
+      createdAt: "2026-08-28T12:00:00.000Z",
+      operation: "add_iteration",
+      projectId: "proj-xyz",
+      fieldId: "field-abc",
+      fieldName: "Old name",
+      iterationsBefore: [],
+      assignments: [
+        { itemId: "item-1", label: "Issue #41", iterationTitle: "Sprint 1" },
+        { itemId: "item-2", label: "Issue #42", iterationTitle: "Sprint 1" },
+      ],
+    });
+    const gql = vi.fn()
+      .mockResolvedValueOnce({
+        node: {
+          fields: {
+            nodes: [
+              {
+                id: "field-abc",
+                name: "Sprint",
+                configuration: {
+                  duration: 7,
+                  startDay: 1,
+                  iterations: [{ id: "fresh-1", title: "Sprint 1", startDate: "2026-01-01", duration: 7 }],
+                  completedIterations: [],
+                },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockResolvedValueOnce(SET_VALUE_OK);
+    gql
+      .mockImplementationOnce(verifyReadEchoingWrites(gql, ["item-1"]))
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockImplementationOnce(verifyReadEchoingWrites(gql, ["item-1"]))
+      .mockResolvedValueOnce(SET_VALUE_OK)
+      .mockImplementationOnce(verifyReadEchoingWrites(gql, ["item-1"]));
+
+    const result: any = await restoreIterationSnapshot(gql as unknown as GraphQLFn, "/snap/s.json");
+
+    // The read uses the field's current name, not the one in the snapshot.
+    expect(captureCall(gql, 3).variables).toEqual({ ids: ["item-1", "item-2"], fieldName: "Sprint" });
+    expect(result.assignmentsRestored).toMatchObject({
+      restored: 1,
+      verified: 1,
+      retried: 1,
+      byIteration: { "Sprint 1": 1 },
+      snapshotPath: "/snap/s.json",
+    });
+    expect(result.assignmentsRestored.failed).toHaveLength(1);
+    expect(result.assignmentsRestored.failed[0]).toMatchObject({ itemId: "item-1", label: "Issue #41" });
+    expect(result.assignmentsRestored.failed[0].reason).toContain("restore_iteration_snapshot with /snap/s.json");
+  });
+});
+
 describe("restoreIterationSnapshot", () => {
   const SNAPSHOT = {
     version: 1,
@@ -1403,7 +1917,7 @@ describe("restoreIterationSnapshot", () => {
     ],
   };
 
-  /** Config read, then one restore mutation per assignment. */
+  /** Config read, one restore mutation per assignment, then the verifying read. */
   function mockForReplay() {
     const mock = vi.fn().mockResolvedValueOnce({
       node: {
@@ -1431,6 +1945,7 @@ describe("restoreIterationSnapshot", () => {
         updateProjectV2ItemFieldValue: { projectV2Item: { id: "item" } },
       });
     }
+    mock.mockImplementationOnce(verifyReadEchoingWrites(mock));
     return mock as unknown as GraphQLFn;
   }
 
@@ -1442,10 +1957,17 @@ describe("restoreIterationSnapshot", () => {
 
     expect(mockRead).toHaveBeenCalledWith("/snap/s.json");
     expect(result.assignmentsRestored.restored).toBe(2);
+    expect(result.assignmentsRestored.verified).toBe(2);
+    expect(result.assignmentsRestored.retried).toBe(0);
     expect(result.assignmentsRestored.failed).toEqual([]);
+    expect(vi.mocked(gql)).toHaveBeenCalledTimes(4);
+    expect(captureCall(vi.mocked(gql), 3).variables).toEqual({
+      ids: ["item-1", "item-2"],
+      fieldName: "Sprint",
+    });
 
     // The ids come from the fresh read, not from the (stale) snapshot.
-    const restores = vi.mocked(gql).mock.calls.slice(1);
+    const restores = vi.mocked(gql).mock.calls.slice(1, 3);
     expect(restores.map((c) => (c[1] as any).iterationId)).toEqual([
       "fresh-1",
       "fresh-2",

@@ -1,11 +1,15 @@
-import { graphql } from "@octokit/graphql";
 import {
   readIterationSnapshot,
   writeIterationSnapshot,
   type IterationOperation,
 } from "./iteration-snapshots.js";
+import type { GraphQLFn } from "../lib/graphql.js";
+import { getProjectId, getProjectItemId } from "../lib/resolve.js";
+import { jsonResult } from "../lib/result.js";
+import { readItemFieldValues, verifyAndRetry } from "../lib/verify-restore.js";
+import type { ToolModule } from "./registry.js";
 
-export type GraphQLFn = typeof graphql;
+export type { GraphQLFn };
 
 export interface IterationInput {
   projectId: string;
@@ -37,90 +41,9 @@ export interface AssignIterationInput {
   iterationId: string;
 }
 
-export async function getProjectId(
-  graphqlFn: GraphQLFn,
-  owner: string,
-  number: number
-): Promise<string> {
-  const result = await graphqlFn<any>(
-    `
-    query($owner: String!, $number: Int!) {
-      repositoryOwner(login: $owner) {
-        ... on User {
-          projectV2(number: $number) {
-            id
-          }
-        }
-        ... on Organization {
-          projectV2(number: $number) {
-            id
-          }
-        }
-      }
-    }
-  `,
-    { owner, number }
-  );
-  return result.repositoryOwner.projectV2.id;
-}
-
-/**
- * Resolve a project item ID from an issue *or* pull request number.
- *
- * ProjectsV2 boards hold both, so this queries the `issueOrPullRequest` union. The previous
- * `repository.issue(number:)` form failed outright on PR items with "Could not resolve to an
- * Issue with the number of N" (#20, #25).
- */
-export async function getProjectItemId(
-  graphqlFn: GraphQLFn,
-  owner: string,
-  repo: string,
-  issueNumber: number,
-  projectNumber: number
-): Promise<string> {
-  const result = await graphqlFn<any>(
-    `
-    query($owner: String!, $repo: String!, $issueNumber: Int!) {
-      repository(owner: $owner, name: $repo) {
-        issueOrPullRequest(number: $issueNumber) {
-          __typename
-          ... on Issue {
-            projectItems(first: 20) {
-              nodes { id project { number } }
-            }
-          }
-          ... on PullRequest {
-            projectItems(first: 20) {
-              nodes { id project { number } }
-            }
-          }
-        }
-      }
-    }
-  `,
-    { owner, repo, issueNumber }
-  );
-
-  const content = result.repository?.issueOrPullRequest;
-  if (!content) {
-    throw new Error(
-      `No issue or pull request #${issueNumber} in ${owner}/${repo}`
-    );
-  }
-
-  const item = content.projectItems.nodes.find(
-    (node: any) => node.project.number === projectNumber
-  );
-
-  if (!item) {
-    const kind = content.__typename === "PullRequest" ? "Pull request" : "Issue";
-    throw new Error(
-      `${kind} #${issueNumber} not found in project #${projectNumber}`
-    );
-  }
-
-  return item.id;
-}
+// Project and project-item lookups live in src/lib/resolve.ts so every tool module can
+// share them; re-exported here because this is where they were first defined.
+export { getProjectId, getProjectItemId };
 
 /** Field shape returned by both branches of `createIterationField`. */
 const ITERATION_FIELD_SELECTION = `
@@ -131,6 +54,12 @@ const ITERATION_FIELD_SELECTION = `
         duration
         startDay
         iterations {
+          id
+          title
+          startDate
+          duration
+        }
+        completedIterations {
           id
           title
           startDate
@@ -469,7 +398,9 @@ async function getIterationFieldConfig(
 }
 
 /**
- * Capture every item's iteration assignment before a field update.
+ * Capture every item's iteration assignment before a field update, archived
+ * items included: the field update detaches their values too (seen live), and
+ * the default `items` connection leaves them out.
  *
  * Required because `updateProjectV2Field` regenerates the ID of every iteration — even
  * ones resubmitted byte-identically — which detaches all item values. Assignments are
@@ -489,7 +420,7 @@ export async function snapshotIterationAssignments(
       query($projectId: ID!, $cursor: String, $fieldName: String!) {
         node(id: $projectId) {
           ... on ProjectV2 {
-            items(first: 100, after: $cursor) {
+            items(first: 100, after: $cursor, archivedStates: [ARCHIVED, NOT_ARCHIVED]) {
               pageInfo { hasNextPage endCursor }
               nodes {
                 id
@@ -530,32 +461,7 @@ export async function snapshotIterationAssignments(
   }
 }
 
-/** Re-apply a snapshot after the field update, mapping old titles to freshly-minted IDs. */
-export async function restoreIterationAssignments(
-  graphqlFn: GraphQLFn,
-  projectId: string,
-  fieldId: string,
-  snapshot: IterationAssignment[],
-  freshIterations: Array<{ id: string; title: string }>,
-): Promise<{
-  restored: number;
-  failed: IterationAssignment[];
-  byIteration: AssignmentsByIteration;
-}> {
-  const idByTitle = new Map(freshIterations.map((i) => [i.title, i.id]));
-  const failed: IterationAssignment[] = [];
-  const byIteration: AssignmentsByIteration = {};
-  let restored = 0;
-
-  for (const entry of snapshot) {
-    const iterationId = idByTitle.get(entry.iterationTitle);
-    if (!iterationId) {
-      failed.push(entry);
-      continue;
-    }
-    try {
-      await graphqlFn<any>(
-        `
+const SET_ITERATION_MUTATION = `
         mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $iterationId: String!) {
           updateProjectV2ItemFieldValue(input: {
             projectId: $projectId
@@ -564,18 +470,142 @@ export async function restoreIterationAssignments(
             value: { iterationId: $iterationId }
           }) { projectV2Item { id } }
         }
+      `;
+
+/** An assignment that could not be put back, and why. */
+export interface FailedIterationAssignment extends IterationAssignment {
+  reason: string;
+}
+
+export interface IterationRestoreReport {
+  /** Writes the API accepted and the verifying read did not contradict. */
+  restored: number;
+  /** Of those, how many a read after the restore confirmed on the item. */
+  verified: number;
+  /** How many were not in place at the first check and were written again. */
+  retried: number;
+  /** Not restored: refused by the API, no such iteration, or still missing after the retries. */
+  failed: FailedIterationAssignment[];
+  byIteration: AssignmentsByIteration;
+  /** Archived items unarchived for the write and archived again. Only when non-zero. */
+  rearchived?: number;
+  /** Accepted writes that could not be checked because the verifying read failed. */
+  unverified?: number;
+  verificationError?: string;
+  /** Present whenever something failed or could not be verified: the file to replay. */
+  snapshotPath?: string;
+}
+
+/**
+ * Re-apply a snapshot after the field update, mapping old titles to freshly-minted IDs,
+ * then verify: read the items back, and write again any whose iteration is not
+ * there (see src/lib/verify-restore.ts for why an accepted write is not trusted).
+ *
+ * GitHub refuses a field update on an archived item ("The item is archived and
+ * cannot be updated", seen live), so such an item is unarchived, set and
+ * archived again. `rearchived` counts those and is only present when non-zero.
+ */
+export async function restoreIterationAssignments(
+  graphqlFn: GraphQLFn,
+  projectId: string,
+  fieldId: string,
+  snapshot: IterationAssignment[],
+  freshIterations: Array<{ id: string; title: string }>,
+  verify: { fieldName: string; snapshotPath?: string },
+): Promise<IterationRestoreReport> {
+  const idByTitle = new Map(freshIterations.map((i) => [i.title, i.id]));
+  const failed: FailedIterationAssignment[] = [];
+  const written: IterationAssignment[] = [];
+  const rearchivedItems = new Set<string>();
+
+  const itemMutation = (name: string, itemId: string) =>
+    graphqlFn<any>(
+      `
+        mutation($projectId: ID!, $itemId: ID!) {
+          ${name}(input: { projectId: $projectId, itemId: $itemId }) { item { id } }
+        }
       `,
-        { projectId, itemId: entry.itemId, fieldId, iterationId },
-      );
-      restored++;
-      byIteration[entry.iterationTitle] =
-        (byIteration[entry.iterationTitle] ?? 0) + 1;
-    } catch {
-      failed.push(entry);
+      { projectId, itemId },
+    );
+
+  /** One write, taking an archived item out of the archive for its length. */
+  const write = async (entry: IterationAssignment): Promise<void> => {
+    const setValue = () =>
+      graphqlFn<any>(SET_ITERATION_MUTATION, {
+        projectId,
+        itemId: entry.itemId,
+        fieldId,
+        iterationId: idByTitle.get(entry.iterationTitle)!,
+      });
+    try {
+      await setValue();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (!/archived/i.test(reason)) throw error;
+      await itemMutation("unarchiveProjectV2Item", entry.itemId);
+      try {
+        await setValue();
+      } finally {
+        await itemMutation("archiveProjectV2Item", entry.itemId);
+      }
+      rearchivedItems.add(entry.itemId);
+    }
+  };
+
+  for (const entry of snapshot) {
+    if (!idByTitle.has(entry.iterationTitle)) {
+      failed.push({
+        ...entry,
+        reason: `The field has no iteration titled '${entry.iterationTitle}'`,
+      });
+      continue;
+    }
+    try {
+      await write(entry);
+      written.push(entry);
+    } catch (error) {
+      failed.push({
+        ...entry,
+        reason: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
-  return { restored, failed, byIteration };
+  const outcome = await verifyAndRetry<IterationAssignment, { iterationId?: string } | null>({
+    entries: written,
+    read: (itemIds) =>
+      readItemFieldValues(
+        graphqlFn,
+        itemIds,
+        verify.fieldName,
+        "... on ProjectV2ItemFieldIterationValue { iterationId title }",
+      ),
+    matches: (entry, current) =>
+      current?.iterationId === idByTitle.get(entry.iterationTitle),
+    rewrite: write,
+    recovery: verify.snapshotPath
+      ? `Run restore_iteration_snapshot with ${verify.snapshotPath}`
+      : undefined,
+  });
+  for (const { entry, reason } of outcome.missing) failed.push({ ...entry, reason });
+
+  const restored = [...outcome.verified, ...outcome.unverified];
+  const incomplete = failed.length > 0 || outcome.unverified.length > 0;
+  return {
+    restored: restored.length,
+    verified: outcome.verified.length,
+    retried: outcome.retried.length,
+    failed,
+    byIteration: countByIteration(restored),
+    ...(rearchivedItems.size > 0 ? { rearchived: rearchivedItems.size } : {}),
+    ...(outcome.verificationError
+      ? {
+          unverified: outcome.unverified.length,
+          verificationError: outcome.verificationError,
+        }
+      : {}),
+    ...(incomplete && verify.snapshotPath ? { snapshotPath: verify.snapshotPath } : {}),
+  };
 }
 
 export async function addIteration(
@@ -691,6 +721,7 @@ export async function addIteration(
       ...(field.configuration.completedIterations ?? []),
       ...(field.configuration.iterations ?? []),
     ],
+    { fieldName: field.name ?? config.name, snapshotPath },
   );
 
   return { ...field, assignmentsRestored: restoreReport, snapshotPath };
@@ -837,6 +868,7 @@ export async function updateIteration(
       ...(field.configuration.completedIterations ?? []),
       ...(field.configuration.iterations ?? []),
     ],
+    { fieldName: field.name ?? config.name, snapshotPath },
   );
 
   return { ...field, assignmentsRestored: restoreReport, snapshotPath };
@@ -868,6 +900,8 @@ export async function restoreIterationSnapshot(
     snapshot.fieldId,
     snapshot.assignments,
     config.iterations,
+    // The field's current name, not the snapshot's: it may have been renamed since.
+    { fieldName: config.name, snapshotPath },
   );
 
   return {
@@ -945,3 +979,223 @@ export async function assignIssueToIteration(
 
   return result.updateProjectV2ItemFieldValue.projectV2Item;
 }
+
+export const iterationTools: ToolModule = [
+  {
+    definition: {
+      name: "create_iteration_field",
+      description:
+        "Create an iteration field on a ProjectsV2 with weekly sprints. Returns field ID and iteration IDs.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          projectId: {
+            type: "string",
+            description: "Project node ID",
+          },
+          fieldName: {
+            type: "string",
+            description: "Field name (e.g., 'Sprint', 'Iteration')",
+          },
+          duration: {
+            type: "number",
+            description: "Duration in days for each iteration (typically 7 for weekly)",
+          },
+          startDate: {
+            type: "string",
+            description: "Start date in YYYY-MM-DD format",
+          },
+          iterations: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                title: { type: "string" },
+                startDate: { type: "string" },
+                duration: { type: "number" },
+              },
+              required: ["title", "startDate", "duration"],
+            },
+            description: "Array of iteration definitions",
+          },
+        },
+        required: ["projectId", "fieldName", "duration", "startDate", "iterations"],
+      },
+    },
+    handler: async (args, ctx) => {
+      const input = args as unknown as IterationInput;
+      const field = await createIterationField(ctx.graphql, input);
+      return jsonResult(field);
+    },
+  },
+  {
+    definition: {
+      name: "assign_issue_to_iteration",
+      description:
+        "Assign an issue or pull request to a specific iteration in a ProjectsV2. The item must already be on the board. Identify it either by number (owner + repo + issueNumber + projectNumber) or directly by project item ID (itemId + projectId, or itemId + owner + projectNumber).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          owner: {
+            type: "string",
+            description:
+              "Repository owner. Required unless both itemId and projectId are given.",
+          },
+          repo: {
+            type: "string",
+            description: "Repository name. Required when looking the item up by number.",
+          },
+          projectNumber: {
+            type: "number",
+            description: "Project number (not ID). Required unless projectId is given.",
+          },
+          issueNumber: {
+            type: "number",
+            description:
+              "Issue or pull request number. Required unless itemId is given.",
+          },
+          itemId: {
+            type: "string",
+            description:
+              "Project item ID (PVTI_...). Skips the number lookup when supplied.",
+          },
+          projectId: {
+            type: "string",
+            description:
+              "Project node ID (PVT_...). Skips the project lookup when supplied.",
+          },
+          fieldId: {
+            type: "string",
+            description: "Iteration field ID",
+          },
+          iterationId: {
+            type: "string",
+            description: "Iteration ID to assign to",
+          },
+        },
+        required: ["fieldId", "iterationId"],
+      },
+    },
+    handler: async (args, ctx) => {
+      const input = args as unknown as AssignIterationInput;
+      const item = await assignIssueToIteration(ctx.graphql, input);
+      return jsonResult(item);
+    },
+  },
+  {
+    definition: {
+      name: "add_iteration",
+      description:
+        "Add a new iteration to an existing iteration field on a ProjectsV2. Fetches current iterations and appends the new one.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          projectId: {
+            type: "string",
+            description: "Project node ID (e.g., PVT_kwHOAwJiCM4BNC20)",
+          },
+          fieldId: {
+            type: "string",
+            description: "Iteration field ID",
+          },
+          title: {
+            type: "string",
+            description: "Iteration title (e.g., 'Sprint 5', 'Phase 4: Production hardening')",
+          },
+          startDate: {
+            type: "string",
+            description: "Start date in YYYY-MM-DD format",
+          },
+          duration: {
+            type: "number",
+            description: "Duration in days (typically 7 or 14)",
+          },
+          dryRun: {
+            type: "boolean",
+            description:
+              "Report what the call would do and mutate nothing. Returns the iterations before and after, a per-iteration breakdown of the assignments that would be snapshotted and restored, and any detected rename. Recommended before a real call: the mutation regenerates every iteration ID and detaches every assignment.",
+          },
+        },
+        required: ["projectId", "fieldId", "title", "startDate", "duration"],
+      },
+    },
+    handler: async (args, ctx) => {
+      const input = args as unknown as AddIterationInput;
+      const field = await addIteration(ctx.graphql, input);
+      return jsonResult(field);
+    },
+  },
+  {
+    definition: {
+      name: "update_iteration",
+      description:
+        "Update an existing iteration's title, start date, or duration on a ProjectsV2 iteration field.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          projectId: {
+            type: "string",
+            description: "Project node ID (e.g., PVT_kwHOAwJiCM4BNC20)",
+          },
+          fieldId: {
+            type: "string",
+            description: "Iteration field ID",
+          },
+          iterationId: {
+            type: "string",
+            description: "Iteration ID to update",
+          },
+          title: {
+            type: "string",
+            description: "New iteration title (optional)",
+          },
+          startDate: {
+            type: "string",
+            description: "New start date in YYYY-MM-DD format (optional)",
+          },
+          duration: {
+            type: "number",
+            description: "New duration in days (optional)",
+          },
+          dryRun: {
+            type: "boolean",
+            description:
+              "Report what the call would do and mutate nothing. Returns the iterations before and after, a per-iteration breakdown of the assignments that would be snapshotted and restored, and any detected rename. Recommended before a real call: the mutation regenerates every iteration ID and detaches every assignment.",
+          },
+        },
+        required: ["projectId", "fieldId", "iterationId"],
+      },
+    },
+    handler: async (args, ctx) => {
+      const input = args as unknown as UpdateIterationInput;
+      const field = await updateIteration(ctx.graphql, input);
+      return jsonResult(field);
+    },
+  },
+  {
+    definition: {
+      name: "restore_iteration_snapshot",
+      description:
+        "Re-apply an iteration snapshot written by add_iteration or update_iteration. Use it when a call reported failed restores, or when a call was interrupted before its restore finished — the snapshot path is in the tool's response. Idempotent: assignments an item already has are re-applied harmlessly.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          snapshotPath: {
+            type: "string",
+            description:
+              "Path to the snapshot JSON, as returned in the snapshotPath field of an add_iteration or update_iteration response (under ~/.config/github-projects-mcp/iteration-snapshots/)",
+          },
+        },
+        required: ["snapshotPath"],
+      },
+    },
+    handler: async (args, ctx) => {
+      const { snapshotPath } = args as unknown as { snapshotPath: string };
+      const result = await restoreIterationSnapshot(
+        ctx.graphql,
+        snapshotPath,
+      );
+      return jsonResult(result);
+    },
+  },
+];

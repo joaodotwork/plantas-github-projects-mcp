@@ -1,0 +1,653 @@
+{
+  "tools": [
+    {
+      "name": "auth_status",
+      "description": "Show how this server is authenticated to GitHub: credential source (env var name, gh, or device-flow), login, OAuth scopes and host. Read-only; re-checks the credential on every call and never returns the token. Use it to diagnose authentication or missing-scope errors.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "create_project",
+      "description": "Create a new GitHub Project (ProjectsV2). Returns the project ID and number.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "GitHub username or organization name"
+          },
+          "title": {
+            "type": "string",
+            "description": "Project title"
+          },
+          "description": {
+            "type": "string",
+            "description": "Project description (optional)"
+          }
+        },
+        "required": [
+          "owner",
+          "title"
+        ]
+      }
+    },
+    {
+      "name": "create_milestone",
+      "description": "Create a milestone in a repository. Returns the milestone number and ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "Repository owner"
+          },
+          "repo": {
+            "type": "string",
+            "description": "Repository name"
+          },
+          "title": {
+            "type": "string",
+            "description": "Milestone title"
+          },
+          "description": {
+            "type": "string",
+            "description": "Milestone description (optional)"
+          },
+          "dueOn": {
+            "type": "string",
+            "description": "Due date in ISO 8601 format (optional)"
+          }
+        },
+        "required": [
+          "owner",
+          "repo",
+          "title"
+        ]
+      }
+    },
+    {
+      "name": "set_issue_milestone",
+      "description": "Set or change the milestone on an existing issue or pull request. Pass milestoneNumber: null to clear it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "Repository owner"
+          },
+          "repo": {
+            "type": "string",
+            "description": "Repository name"
+          },
+          "issueNumber": {
+            "type": "number",
+            "description": "Issue or pull request number"
+          },
+          "milestoneNumber": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Milestone number to assign, or null to remove the current milestone"
+          }
+        },
+        "required": [
+          "owner",
+          "repo",
+          "issueNumber",
+          "milestoneNumber"
+        ]
+      }
+    },
+    {
+      "name": "create_issue",
+      "description": "Create an issue with optional milestone, labels, assignees, issue type, parent issue and projects. Returns the issue number and URL.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "Repository owner"
+          },
+          "repo": {
+            "type": "string",
+            "description": "Repository name"
+          },
+          "title": {
+            "type": "string",
+            "description": "Issue title"
+          },
+          "body": {
+            "type": "string",
+            "description": "Issue body (markdown)"
+          },
+          "milestoneNumber": {
+            "type": "number",
+            "description": "Milestone number to assign (optional)"
+          },
+          "labelIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of label IDs to assign (optional)"
+          },
+          "assignees": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of usernames to assign (optional)"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of label names to assign, case-insensitive (optional; combined with labelIds)"
+          },
+          "issueType": {
+            "type": "string",
+            "description": "Issue type name, e.g. Task, Bug or Feature (optional)"
+          },
+          "parentIssue": {
+            "type": "string",
+            "description": "Parent issue, to create this as its sub-issue: a number in the same repository, owner/repo#123 or an issue URL (optional)"
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "string",
+                  "description": "Project owner (username or org); defaults to the repository owner"
+                },
+                "number": {
+                  "type": "number",
+                  "description": "Project number"
+                },
+                "status": {
+                  "type": "string",
+                  "description": "Status to set on the new item, e.g. Todo (optional)"
+                }
+              },
+              "required": [
+                "number"
+              ]
+            },
+            "description": "ProjectsV2 boards to add the issue to (optional)"
+          }
+        },
+        "required": [
+          "owner",
+          "repo",
+          "title",
+          "body"
+        ]
+      }
+    },
+    {
+      "name": "add_issue_to_project",
+      "description": "Add an issue to a ProjectsV2 board. Returns the project item ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project node ID (e.g., PVT_kwHOAwJiCM4BNC20)"
+          },
+          "issueId": {
+            "type": "string",
+            "description": "Issue node ID"
+          }
+        },
+        "required": [
+          "projectId",
+          "issueId"
+        ]
+      }
+    },
+    {
+      "name": "create_iteration_field",
+      "description": "Create an iteration field on a ProjectsV2 with weekly sprints. Returns field ID and iteration IDs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project node ID"
+          },
+          "fieldName": {
+            "type": "string",
+            "description": "Field name (e.g., 'Sprint', 'Iteration')"
+          },
+          "duration": {
+            "type": "number",
+            "description": "Duration in days for each iteration (typically 7 for weekly)"
+          },
+          "startDate": {
+            "type": "string",
+            "description": "Start date in YYYY-MM-DD format"
+          },
+          "iterations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "startDate": {
+                  "type": "string"
+                },
+                "duration": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "title",
+                "startDate",
+                "duration"
+              ]
+            },
+            "description": "Array of iteration definitions"
+          }
+        },
+        "required": [
+          "projectId",
+          "fieldName",
+          "duration",
+          "startDate",
+          "iterations"
+        ]
+      }
+    },
+    {
+      "name": "assign_issue_to_iteration",
+      "description": "Assign an issue or pull request to a specific iteration in a ProjectsV2. The item must already be on the board. Identify it either by number (owner + repo + issueNumber + projectNumber) or directly by project item ID (itemId + projectId, or itemId + owner + projectNumber).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "Repository owner. Required unless both itemId and projectId are given."
+          },
+          "repo": {
+            "type": "string",
+            "description": "Repository name. Required when looking the item up by number."
+          },
+          "projectNumber": {
+            "type": "number",
+            "description": "Project number (not ID). Required unless projectId is given."
+          },
+          "issueNumber": {
+            "type": "number",
+            "description": "Issue or pull request number. Required unless itemId is given."
+          },
+          "itemId": {
+            "type": "string",
+            "description": "Project item ID (PVTI_...). Skips the number lookup when supplied."
+          },
+          "projectId": {
+            "type": "string",
+            "description": "Project node ID (PVT_...). Skips the project lookup when supplied."
+          },
+          "fieldId": {
+            "type": "string",
+            "description": "Iteration field ID"
+          },
+          "iterationId": {
+            "type": "string",
+            "description": "Iteration ID to assign to"
+          }
+        },
+        "required": [
+          "fieldId",
+          "iterationId"
+        ]
+      }
+    },
+    {
+      "name": "add_subissue",
+      "description": "Add a sub-issue to a given issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issueId": {
+            "type": "string",
+            "description": "The node ID of the parent issue."
+          },
+          "subIssueId": {
+            "type": "string",
+            "description": "The node ID of the sub-issue."
+          },
+          "subIssueUrl": {
+            "type": "string",
+            "description": "The URL of the sub-issue."
+          },
+          "replaceParent": {
+            "type": "boolean",
+            "description": "Option to replace parent issue if one already exists."
+          }
+        },
+        "required": [
+          "issueId"
+        ]
+      }
+    },
+    {
+      "name": "remove_subissue",
+      "description": "Remove a sub-issue from a given issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issueId": {
+            "type": "string",
+            "description": "The node ID of the parent issue."
+          },
+          "subIssueId": {
+            "type": "string",
+            "description": "The node ID of the sub-issue to remove."
+          }
+        },
+        "required": [
+          "issueId",
+          "subIssueId"
+        ]
+      }
+    },
+    {
+      "name": "reprioritize_subissue",
+      "description": "Reprioritize a sub-issue within a given issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issueId": {
+            "type": "string",
+            "description": "The node ID of the parent issue."
+          },
+          "subIssueId": {
+            "type": "string",
+            "description": "The node ID of the sub-issue to reprioritize."
+          },
+          "afterId": {
+            "type": "string",
+            "description": "The ID of the sub-issue to be prioritized after (either afterId OR beforeId should be specified)."
+          },
+          "beforeId": {
+            "type": "string",
+            "description": "The ID of the sub-issue to be prioritized before (either afterId OR beforeId should be specified)."
+          }
+        },
+        "required": [
+          "issueId",
+          "subIssueId"
+        ]
+      }
+    },
+    {
+      "name": "get_repository_info",
+      "description": "Get repository ID, label IDs, milestone info and available issue types. Useful for gathering IDs needed for other operations.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "Repository owner"
+          },
+          "repo": {
+            "type": "string",
+            "description": "Repository name"
+          }
+        },
+        "required": [
+          "owner",
+          "repo"
+        ]
+      }
+    },
+    {
+      "name": "get_project_info",
+      "description": "Get project ID, field IDs, and iteration IDs. Useful for configuring iterations.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "Project owner (username or org)"
+          },
+          "projectNumber": {
+            "type": "number",
+            "description": "Project number"
+          }
+        },
+        "required": [
+          "owner",
+          "projectNumber"
+        ]
+      }
+    },
+    {
+      "name": "update_item_status",
+      "description": "Update the status of a project item using human-readable status values. Automatically resolves field and option IDs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project node ID (e.g., PVT_kwHOAwJiCM4BNC20)"
+          },
+          "itemId": {
+            "type": "string",
+            "description": "Project item node ID (e.g., PVTI_lAHOAwJiCM4BNC20...)"
+          },
+          "status": {
+            "type": "string",
+            "description": "Human-readable status value (e.g., 'Todo', 'In Progress', 'Done')"
+          }
+        },
+        "required": [
+          "projectId",
+          "itemId",
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "update_project_settings",
+      "description": "Update project settings like title, description, readme, or visibility.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project node ID (e.g., PVT_kwHOAwJiCM4BNC20)"
+          },
+          "title": {
+            "type": "string",
+            "description": "New project title (optional)"
+          },
+          "shortDescription": {
+            "type": "string",
+            "description": "New short description (optional)"
+          },
+          "readme": {
+            "type": "string",
+            "description": "New README content (optional)"
+          },
+          "public": {
+            "type": "boolean",
+            "description": "Set project visibility (optional)"
+          }
+        },
+        "required": [
+          "projectId"
+        ]
+      }
+    },
+    {
+      "name": "create_project_status_update",
+      "description": "Create a status update for a project board.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project node ID"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "INACTIVE",
+              "ON_TRACK",
+              "AT_RISK",
+              "OFF_TRACK",
+              "COMPLETE"
+            ],
+            "description": "The status level"
+          },
+          "body": {
+            "type": "string",
+            "description": "Status update body (markdown)"
+          },
+          "startDate": {
+            "type": "string",
+            "description": "Start date (YYYY-MM-DD)"
+          },
+          "targetDate": {
+            "type": "string",
+            "description": "Target date (YYYY-MM-DD)"
+          }
+        },
+        "required": [
+          "projectId",
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "get_project_status_updates",
+      "description": "Get recent status updates for a project.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project node ID"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Number of updates to retrieve (default: 5)"
+          }
+        },
+        "required": [
+          "projectId"
+        ]
+      }
+    },
+    {
+      "name": "add_iteration",
+      "description": "Add a new iteration to an existing iteration field on a ProjectsV2. Fetches current iterations and appends the new one.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project node ID (e.g., PVT_kwHOAwJiCM4BNC20)"
+          },
+          "fieldId": {
+            "type": "string",
+            "description": "Iteration field ID"
+          },
+          "title": {
+            "type": "string",
+            "description": "Iteration title (e.g., 'Sprint 5', 'Phase 4: Production hardening')"
+          },
+          "startDate": {
+            "type": "string",
+            "description": "Start date in YYYY-MM-DD format"
+          },
+          "duration": {
+            "type": "number",
+            "description": "Duration in days (typically 7 or 14)"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Report what the call would do and mutate nothing. Returns the iterations before and after, a per-iteration breakdown of the assignments that would be snapshotted and restored, and any detected rename. Recommended before a real call: the mutation regenerates every iteration ID and detaches every assignment."
+          }
+        },
+        "required": [
+          "projectId",
+          "fieldId",
+          "title",
+          "startDate",
+          "duration"
+        ]
+      }
+    },
+    {
+      "name": "update_iteration",
+      "description": "Update an existing iteration's title, start date, or duration on a ProjectsV2 iteration field.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project node ID (e.g., PVT_kwHOAwJiCM4BNC20)"
+          },
+          "fieldId": {
+            "type": "string",
+            "description": "Iteration field ID"
+          },
+          "iterationId": {
+            "type": "string",
+            "description": "Iteration ID to update"
+          },
+          "title": {
+            "type": "string",
+            "description": "New iteration title (optional)"
+          },
+          "startDate": {
+            "type": "string",
+            "description": "New start date in YYYY-MM-DD format (optional)"
+          },
+          "duration": {
+            "type": "number",
+            "description": "New duration in days (optional)"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Report what the call would do and mutate nothing. Returns the iterations before and after, a per-iteration breakdown of the assignments that would be snapshotted and restored, and any detected rename. Recommended before a real call: the mutation regenerates every iteration ID and detaches every assignment."
+          }
+        },
+        "required": [
+          "projectId",
+          "fieldId",
+          "iterationId"
+        ]
+      }
+    },
+    {
+      "name": "restore_iteration_snapshot",
+      "description": "Re-apply an iteration snapshot written by add_iteration or update_iteration. Use it when a call reported failed restores, or when a call was interrupted before its restore finished — the snapshot path is in the tool's response. Idempotent: assignments an item already has are re-applied harmlessly.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "snapshotPath": {
+            "type": "string",
+            "description": "Path to the snapshot JSON, as returned in the snapshotPath field of an add_iteration or update_iteration response (under ~/.config/github-projects-mcp/iteration-snapshots/)"
+          }
+        },
+        "required": [
+          "snapshotPath"
+        ]
+      }
+    }
+  ]
+}

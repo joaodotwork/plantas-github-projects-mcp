@@ -13,3 +13,7 @@
 # Help resolve conflicts when config dir is a symlink (worktrees)
 .claude merge=keep-symlink
 .plantas merge=keep-symlink
+
+# The tool module list is append-only, one module per line: let parallel branches
+# that each add a line merge without conflicts.
+src/tools/modules.ts merge=union
