@@ -277,3 +277,31 @@ describe("resolveProjectItem / resolveProjectItemId", () => {
     );
   });
 });
+
+describe("NOT_FOUND from the API", () => {
+  const notFound = Object.assign(new Error("Could not resolve to an issue or pull request with the number of 99999."), {
+    errors: [{ type: "NOT_FOUND" }],
+  });
+  const gql = (async () => {
+    throw notFound;
+  }) as any;
+
+  it("resolveIssueOrPullRequest names the repository", async () => {
+    await expect(resolveIssueOrPullRequest(gql, "o/r#99999")).rejects.toThrow(
+      "No issue or pull request #99999 in o/r"
+    );
+  });
+
+  it("resolveProjectItem names the repository", async () => {
+    await expect(resolveProjectItem(gql, { projectId: "PVT_x" }, "o/r#99999")).rejects.toThrow(
+      "No issue or pull request #99999 in o/r"
+    );
+  });
+
+  it("other errors pass through unchanged", async () => {
+    const boom = (async () => {
+      throw new Error("boom");
+    }) as any;
+    await expect(resolveIssueOrPullRequest(boom, "o/r#1")).rejects.toThrow("boom");
+  });
+});

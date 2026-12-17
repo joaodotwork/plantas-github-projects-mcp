@@ -216,12 +216,30 @@ export interface ResolvedIssueOrPullRequest extends IssueRef {
   url: string;
 }
 
+/**
+ * The API fails a query with a NOT_FOUND error (rather than returning null) for
+ * a missing repository, issue or pull request. Turn that into a clear message.
+ */
+function withNotFound(gql: GraphQLFn, message: string): GraphQLFn {
+  return (async (query: any, variables: any) => {
+    try {
+      return await (gql as any)(query, variables);
+    } catch (error: any) {
+      if (error?.errors?.some?.((e: any) => e?.type === "NOT_FOUND")) {
+        throw new Error(message);
+      }
+      throw error;
+    }
+  }) as unknown as GraphQLFn;
+}
+
 /** Resolve an issue or pull request (reference string or parsed ref) to its node ID. */
 export async function resolveIssueOrPullRequest(
   gql: GraphQLFn,
   ref: string | IssueRef
 ): Promise<ResolvedIssueOrPullRequest> {
   const { owner, repo, number } = typeof ref === "string" ? parseIssueRef(ref) : ref;
+  gql = withNotFound(gql, `No issue or pull request #${number} in ${owner}/${repo} (or the credential cannot see it)`);
   const result = await gql<any>(
     `
     query($owner: String!, $repo: String!, $number: Int!) {
@@ -345,6 +363,7 @@ export async function resolveProjectItem(
   ref: string | IssueRef
 ): Promise<ResolvedProjectItem> {
   const { owner, repo, number } = typeof ref === "string" ? parseIssueRef(ref) : ref;
+  gql = withNotFound(gql, `No issue or pull request #${number} in ${owner}/${repo} (or the credential cannot see it)`);
 
   let content: { id: string; type: "Issue" | "PullRequest" } | undefined;
   const { nodes } = await paginateQuery<any>(
