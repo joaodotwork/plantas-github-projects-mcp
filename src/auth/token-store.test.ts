@@ -41,6 +41,20 @@ describe("token-store", () => {
     },
   );
 
+  // Found in the live device-flow test: the directory already existed as 0755
+  // and stayed that way, because mkdir's mode does not touch an existing one.
+  it.skipIf(process.platform === "win32")(
+    "tightens the mode of a pre-existing, wider directory",
+    () => {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+      fs.chmodSync(dir, 0o755);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o755);
+      saveCredentials(credentials, dir);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+      expect(loadCredentials(dir)).toEqual(credentials);
+    },
+  );
+
   it.skipIf(process.platform === "win32")(
     "tightens the mode of a pre-existing, wider file",
     () => {

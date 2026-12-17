@@ -23,6 +23,14 @@ export function saveCredentials(
   dir: string = defaultConfigDir(),
 ): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // mkdir's mode only applies to a directory it creates: one that already
+  // exists keeps its mode (seen live: 0755). Best effort, since the file's own
+  // 0600 is what protects the token and saving must not fail over this.
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // not ours to change, or a filesystem without modes
+  }
   const file = path.join(dir, CREDENTIALS_FILENAME);
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(credentials, null, 2) + "\n", {
