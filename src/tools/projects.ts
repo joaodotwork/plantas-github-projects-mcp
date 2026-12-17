@@ -73,7 +73,37 @@ export const projectTools: ToolModule = [
         }
       );
 
-      return jsonResult(result.createProjectV2.projectV2);
+      const project = result.createProjectV2.projectV2;
+
+      // CreateProjectV2Input has no description field (checked against the
+      // live schema), so the description is set with a second mutation.
+      const description =
+        typeof input.description === "string" ? input.description.trim() : "";
+      if (!description) return jsonResult(project);
+
+      try {
+        const updated = await ctx.graphql<any>(
+          `
+            mutation($input: UpdateProjectV2Input!) {
+              updateProjectV2(input: $input) {
+                projectV2 { shortDescription }
+              }
+            }
+          `,
+          { input: { projectId: project.id, shortDescription: description } }
+        );
+        return jsonResult({
+          ...project,
+          shortDescription: updated.updateProjectV2.projectV2.shortDescription,
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        return jsonResult({
+          ...project,
+          shortDescription: null,
+          warning: `The project was created, but its description could not be set: ${reason}. Set it with update_project_settings.`,
+        });
+      }
     },
   },
   {

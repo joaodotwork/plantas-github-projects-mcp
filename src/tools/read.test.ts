@@ -773,15 +773,41 @@ describe("list_projects", () => {
         },
       });
 
-    const result = await call(
-      "list_projects",
-      { owner: "acme", query: "road map", includeClosed: true },
-      ctx
-    );
+    const result = await call("list_projects", { owner: "acme", includeClosed: true }, ctx);
 
     expect(queryOf(graphql, 1)).toContain(root);
-    expect(variablesOf(graphql, 1)).toMatchObject({ login: "Acme", search: "road map" });
+    expect(variablesOf(graphql, 1)).toMatchObject({ login: "Acme", search: null });
     expect(result.owner).toEqual({ login: "Acme", type });
+  });
+
+  // Seen live: `query: "road map"` alone returns open projects only, so a
+  // closed project was missing from includeClosed: true results.
+  it("searches each state and merges when a text query is combined with includeClosed", async () => {
+    const { graphql, ctx } = setup();
+    const page = (nodes: any[]) => ({
+      owner: {
+        login: "octocat",
+        projectsV2: { totalCount: nodes.length, pageInfo: { hasNextPage: false, endCursor: "c" }, nodes },
+      },
+    });
+    graphql
+      .mockResolvedValueOnce(page([project(9), project(4)]))
+      .mockResolvedValueOnce(page([project(7, { closed: true })]));
+
+    const result = await call("list_projects", { query: "road map", includeClosed: true }, ctx);
+
+    expect(variablesOf(graphql, 0).search).toBe("road map is:open");
+    expect(variablesOf(graphql, 1).search).toBe("road map is:closed");
+    expect(result.projects.map((p: any) => [p.number, p.closed])).toEqual([
+      [9, false],
+      [7, true],
+      [4, false],
+    ]);
+    expect(result).toMatchObject({ totalCount: 3, returned: 3, hasNextPage: false, truncated: false });
+
+    await expect(
+      call("list_projects", { query: "road map", includeClosed: true, after: "c" }, ctx)
+    ).rejects.toThrow(/one search per state/);
   });
 
   it("does not add is:open when the query already picks a state", async () => {

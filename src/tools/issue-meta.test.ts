@@ -357,9 +357,14 @@ describe("labels", () => {
     expect(gh.mutations()[0].variables).toEqual({ id: "I_31", labelIds: ["L_enh"] });
     expect(result).toMatchObject({ removed: ["enhancement"], labels: ["bug"] });
 
-    await expect(
-      meta("remove_labels", { issue: "o/r#31", labels: ["nope"], createMissing: true }, gh.ctx)
-    ).rejects.toThrow(/Unknown label/);
+    const refusal = meta(
+      "remove_labels",
+      { issue: "o/r#31", labels: ["nope"], createMissing: true },
+      gh.ctx
+    );
+    await expect(refusal).rejects.toThrow(/Unknown label/);
+    // It cannot create labels, so it must not suggest the option.
+    await expect(refusal).rejects.not.toThrow(/createMissing/);
     expect(gh.sent(/createLabel/)).toHaveLength(0);
   });
 

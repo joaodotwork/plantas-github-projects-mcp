@@ -238,7 +238,7 @@ export async function resolveLabels(
   owner: string,
   repo: string,
   names: readonly string[],
-  options: { createMissing?: boolean } = {}
+  options: { createMissing?: boolean; offerCreate?: boolean } = {}
 ): Promise<ResolvedLabels> {
   if (names.length === 0) return { labels: [], created: [] };
 
@@ -267,7 +267,9 @@ export async function resolveLabels(
           ? `Available labels: ${allNames.join(", ")}.`
           : `The repository has ${allNames.length}${truncated ? "+" : ""} labels; get_repository_info lists them.`;
     throw new Error(
-      `Unknown label${missing.length > 1 ? "s" : ""} in ${owner}/${repo}: ${hints.join("; ")}. ${listing} Pass createMissing: true to create missing labels.`
+      `Unknown label${missing.length > 1 ? "s" : ""} in ${owner}/${repo}: ${hints.join("; ")}. ${listing}${
+        options.offerCreate === false ? "" : " Pass createMissing: true to create missing labels."
+      }`
     );
   }
 
@@ -612,6 +614,8 @@ async function changeLabels(
   const target = await resolveTarget(gql, ref);
   const { labels, created } = await resolveLabels(gql, target.owner, target.repo, wanted, {
     createMissing: mode !== "remove" && args.createMissing === true,
+    // remove_labels has no createMissing: do not suggest it (seen in the live run).
+    offerCreate: mode !== "remove",
   });
   const labelIds = labels.map((label) => label.id);
   const variables = { id: target.id, labelIds };

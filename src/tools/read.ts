@@ -764,7 +764,8 @@ export const readTools: ToolModule = [
           },
           includeClosed: {
             type: "boolean",
-            description: "Include closed projects (default false)",
+            description:
+              "Include closed projects (default false). With a text query this runs one search per state and merges them, so `after` is not available",
           },
           ...PAGING_PROPERTIES("project", PROJECTS_DEFAULTS),
         },
@@ -777,7 +778,8 @@ export const readTools: ToolModule = [
       const searchParts: string[] = [];
       const query = optionalString(args, "query");
       if (query) searchParts.push(query.trim());
-      if (args.includeClosed !== true && !/\bis:(open|closed)\b/i.test(query ?? "")) {
+      const picksState = /\bis:(open|closed)\b/i.test(query ?? "");
+      if (args.includeClosed !== true && !picksState) {
         searchParts.push("is:open");
       }
       const search = searchParts.join(" ") || null;
@@ -813,14 +815,51 @@ export const readTools: ToolModule = [
              owner: viewer { ${selection} }
            }`;
 
-      const collected = await collect<any>(async (after, first) => {
-        const data = await ctx.graphql<any>(queryText, { ...variables, first, after });
-        if (!data?.owner) {
-          throw new Error(`No user or organization with the login "${ownerLogin}"`);
+      const fetchWith = (searchText: string | null, pagingFor: Paging) =>
+        collect<any>(async (after, first) => {
+          const data = await ctx.graphql<any>(queryText, {
+            ...variables,
+            search: searchText,
+            first,
+            after,
+          });
+          if (!data?.owner) {
+            throw new Error(`No user or organization with the login "${ownerLogin}"`);
+          }
+          owner ??= { login: data.owner.login, type: "User" };
+          return data.owner.projectsV2;
+        }, pagingFor);
+
+      let collected: Collected<any>;
+      if (query && args.includeClosed === true && !picksState) {
+        // Seen live: a non-empty search with no is:open / is:closed returns
+        // open projects only, and the search syntax has no "either state".
+        // So search each state and merge. Cursors of two searches cannot be
+        // combined, hence no `after` here.
+        if (paging.after) {
+          throw new Error(
+            "'after' cannot be combined with a text query and includeClosed: true, because GitHub needs one search per state. Add is:open or is:closed to the query to page through one state, or use all: true."
+          );
         }
-        owner ??= { login: data.owner.login, type: "User" };
-        return data.owner.projectsV2;
-      }, paging);
+        const target = paging.all ? paging.maxItems : paging.limit;
+        const each: Paging = { limit: MAX_PAGE_SIZE, after: null, all: true, maxItems: target };
+        const open = await fetchWith(`${query.trim()} is:open`, each);
+        const closed = await fetchWith(`${query.trim()} is:closed`, each);
+        const merged = [...open.nodes, ...closed.nodes].sort((a, b) => b.number - a.number);
+        const more = merged.length > target || open.truncated || closed.truncated;
+        collected = {
+          nodes: merged.slice(0, target),
+          totalCount:
+            open.totalCount === null || closed.totalCount === null
+              ? null
+              : open.totalCount + closed.totalCount,
+          hasNextPage: more,
+          endCursor: null,
+          truncated: more,
+        };
+      } else {
+        collected = await fetchWith(search, paging);
+      }
 
       return jsonResult({
         owner,
