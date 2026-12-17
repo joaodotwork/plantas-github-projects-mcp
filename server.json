@@ -1,0 +1,37 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.joaodotwork/plantas-github-projects-mcp",
+  "title": "Plantas GitHub Projects",
+  "description": "GitHub Projects v2 tools for agents: items, fields, iterations, views, issues. Auth via gh CLI.",
+  "repository": {
+    "url": "https://github.com/joaodotwork/plantas-github-projects-mcp",
+    "source": "github"
+  },
+  "version": "2.0.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@joaodotwork/plantas-github-projects-mcp",
+      "version": "2.0.1",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "GITHUB_TOKEN",
+          "description": "Optional. A GitHub token with the project scope. Without it the server uses the GitHub CLI login (gh auth token).",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "GH_HOST",
+          "description": "Optional. GitHub Enterprise Server hostname. Defaults to github.com.",
+          "isRequired": false,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}

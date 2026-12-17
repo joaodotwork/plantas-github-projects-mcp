@@ -15,6 +15,17 @@ describe("version", () => {
   it("CHANGELOG.md has an entry for the current version", () => {
     expect(read("../CHANGELOG.md")).toContain(`## ${SERVER_VERSION}`);
   });
+
+  it("server.json matches package.json (MCP Registry listing)", () => {
+    const pkg = JSON.parse(read("../package.json"));
+    const server = JSON.parse(read("../server.json"));
+    expect(server.name).toBe(pkg.mcpName);
+    expect(server.version).toBe(pkg.version);
+    expect(server.packages[0].identifier).toBe(pkg.name);
+    expect(server.packages[0].version).toBe(pkg.version);
+    // The registry rejects descriptions longer than 100 characters.
+    expect(server.description.length).toBeLessThanOrEqual(100);
+  });
 });
 
 describe("README tool reference", () => {

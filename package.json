@@ -1,6 +1,7 @@
 {
   "name": "@joaodotwork/plantas-github-projects-mcp",
-  "version": "2.0.0",
+  "version": "2.0.1",
+  "mcpName": "io.github.joaodotwork/plantas-github-projects-mcp",
   "description": "Plantas GitHub Projects v2 MCP server (unofficial) - automation for creating projects, milestones, issues, and iterations",
   "type": "module",
   "main": "dist/index.js",
