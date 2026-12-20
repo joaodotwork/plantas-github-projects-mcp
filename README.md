@@ -2,6 +2,10 @@
 
 A Model Context Protocol (MCP) server for GitHub Projects v2: read boards and their field values, manage items, fields, views, iterations and project settings, and create and edit the issues that sit on them.
 
+![Claude Code reading the demo board, moving an issue into the current sprint, and adding a Status option with a dry run first](https://raw.githubusercontent.com/joaodotwork/plantas-github-projects-mcp/main/demo/demo.gif)
+
+*A live Claude Code session on the public [demo board](https://github.com/users/joaodotwork/projects/31). The data lives in [plantas-github-projects-mcp-demo](https://github.com/joaodotwork/plantas-github-projects-mcp-demo); the recording is scripted in [`demo/demo.tape`](demo/demo.tape).*
+
 It runs over stdio and works with any MCP client (Claude Code, Claude Desktop, Gemini CLI, ...). Version 2.0.0 exposes 68 tools; see the [tool reference](#tool-reference). Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
